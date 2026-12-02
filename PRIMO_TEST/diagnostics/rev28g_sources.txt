@@ -1,0 +1,545 @@
+========== SOURCE RESIDUAL ==========
+1461:void CNEMOEulerSolver::Source_Residual(CGeometry *geometry, CSolver **solver_container, CNumerics **numerics_container, CConfig *config, unsigned short iMesh) {
+1462-  SU2_ZONE_SCOPED
+1463-
+1464-  /*--- Assign booleans ---*/
+1465-  bool err        = false;
+1466-  const bool implicit   = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
+1467-  const bool frozen     = config->GetFrozen();
+1468-  const bool monoatomic = config->GetMonoatomic();
+1469-  const bool axisymm    = config->GetAxisymmetric();
+1470-  const bool viscous    = config->GetViscous();
+1471-  const bool rans       = (config->GetKind_Turb_Model() != TURB_MODEL::NONE);
+1472-  const bool vol_heat = config->GetHeatSource();
+1473-
+1474-  CNumerics* numerics = numerics_container[SOURCE_FIRST_TERM];
+1475-
+1476-  /*--- REV17B: axisymmetric mass diagnostic, serial only. ---*/
+1477-  su2double rev17bAxisMassSum = 0.0;
+1478-  su2double rev17gAxisSource = 0.0;
+1479-  su2double rev17bAxisMassAbs = 0.0;
+1480-  unsigned long rev17bAxisNodes = 0;
+1481-  unsigned long rev17bOffAxisNodes = 0;
+1482-
+1483-  /*--- Initialize the error counter ---*/
+1484-  unsigned long eAxi_local = 0;
+1485-  unsigned long eChm_local = 0;
+1486-  unsigned long eVib_local = 0;
+1487-
+1488-  /*--- Initialize the source residual to zero ---*/
+1489-  for (auto iVar = 0ul; iVar < nVar; iVar++) Residual[iVar] = 0.0;
+1490-
+1491-  /*--- Preprocess viscous axisymm variables (if necessary) ---*/
+1492-  if (axisymm && viscous) {
+1493-    ComputeAxisymmetricAuxGradients(geometry,config);
+1494-  }
+1495-
+1496-  /*--- Arc heat source: on the first call check the parameters, set the amplitude
+1497-   * (from HEAT_SOURCE_POWER if given) and report the deposited power. ---*/
+1498-  if (vol_heat && ArcHeatSourceAmp < 0.0) {
+1499-    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS
+1500-    {
+1501-      const su2double x_start = config->GetHeatSource_Center()[0];
+1502-      const su2double* HSParam = config->GetHeatSource_Axes();
+1503-      const su2double* Ramp = config->GetHeatSource_Ramp();
+1504-      const auto model = config->GetKind_HeatSourceModel();
+1505-
+1506-      if (model == HEAT_SOURCE_MODEL::TANH_DECAY) {
+1507-        if ((HSParam[1] <= 0.0) || (HSParam[2] <= 0.0) || (HSParam[0] <= x_start))
+1508-          SU2_MPI::Error("Arc heat source needs sigma_r > 0, L_decay > 0 and x_end > x_start.", CURRENT_FUNCTION);
+1509-        if (Ramp[0] >= HSParam[2])
+1510-          SU2_MPI::Error("HEAT_SOURCE_RAMP: delta_on must be smaller than L_decay,\n"
+1511-                         "otherwise the source does not vanish upstream of x_start.", CURRENT_FUNCTION);
+1512-      } else {
+1513-        const GaussianArcParams p = ReadGaussianArc(config);
+1514-        if ((p.Ls <= 0.0) || (p.n <= 0.0) || (p.Lc <= 0.0) || (p.s0 <= 0.0) || (p.Lw <= 0.0) ||
+1515-            (p.L <= 0.0) || (p.d_off <= 0.0) || (p.rp0 < 0.0) || (p.ks < 0.0) || (p.sA < 0.0))
+1516-          SU2_MPI::Error("GAUSSIAN_ARC: L_s, n, L_c, s0, L_w, L, delta_off must be > 0 and r_p0, k_s, s_A >= 0.\n"
+1517-                         "Check HEAT_SOURCE_ARC_START/PEAK/WIDTH/END in the config file.", CURRENT_FUNCTION);
+1518-        if ((p.z_end <= 0.0) || (p.z_end > p.L))
+1519-          SU2_MPI::Error("GAUSSIAN_ARC: z_end must satisfy 0 < z_end <= L.", CURRENT_FUNCTION);
+1520-      }
+1521-
+1522-      /*--- Integral of the shape: 2*pi*r weight if axisymmetric, per unit depth otherwise. ---*/
+1523-      su2double shapeIntegral_local = 0.0, shapeIntegral = 0.0;
+1524-      for (auto iPoint = 0ul; iPoint < nPointDomain; iPoint++) {
+1525-        const su2double* Coord = geometry->nodes->GetCoord(iPoint);
+1526-        const su2double weight = axisymm ? 2.0 * PI_NUMBER * Coord[1] : 1.0;
+1527-        shapeIntegral_local += HeatSourceShape(config, Coord) * geometry->nodes->GetVolume(iPoint) * weight;
+1528-      }
+1529-      SU2_MPI::Allreduce(&shapeIntegral_local, &shapeIntegral, 1, MPI_DOUBLE, MPI_SUM, SU2_MPI::GetComm());
+1530-
+1531-      const su2double Power = config->GetHeatSource_Power();
+1532-      if ((Power > 0.0) && (shapeIntegral <= 0.0))
+1533-        SU2_MPI::Error("Arc heat source does not overlap the mesh, cannot impose HEAT_SOURCE_POWER.", CURRENT_FUNCTION);
+1534-
+1535-      ArcHeatSourceAmp = (Power > 0.0) ? Power / shapeIntegral : config->GetHeatSource_Val();
+1536-
+1537-      if ((rank == MASTER_NODE) && (iMesh == MESH_0)) {
+1538-        if (model == HEAT_SOURCE_MODEL::TANH_DECAY) {
+1539-          cout << "### NEMO ARC HEAT SOURCE (tanh ramps) ACTIVE ###\n"
+1540-               << "    x_start = " << x_start << " m, x_end = " << HSParam[0] << " m, L_decay = " << HSParam[2]
+1541-               << " m, sigma_r = " << HSParam[1] << " m\n"
+1542-               << "    delta_on = " << Ramp[0] << " m, delta_off = " << Ramp[1] << " m\n";
+1543-        } else {
+1544-          const GaussianArcParams p = ReadGaussianArc(config);
+1545-          cout << "### NEMO ARC HEAT SOURCE (GAUSSIAN_ARC) ACTIVE ###\n"
+1546-               << "    x_tip = " << p.x_tip << " m, L = " << p.L << " m, z_end = " << p.z_end
+1547-               << " m, delta_off = " << p.d_off << " m\n"
+1548-               << "    L_s = " << p.Ls << " m, n = " << p.n << ", r_p0 = " << p.rp0 << " m, L_c = " << p.Lc << " m\n"
+1549-               << "    s0 = " << p.s0 << " m, k_s = " << p.ks << ", s_A = " << p.sA << " m, L_w = " << p.Lw << " m\n";
+1550-        }
+1551-        cout << "    amplitude = " << ArcHeatSourceAmp << " W/m^3, V_eff = " << shapeIntegral
+1552-             << (axisymm ? " m^3" : " m^2") << ", deposited power = "
+1553-             << ArcHeatSourceAmp * shapeIntegral << (axisymm ? " W" : " W/m") << endl;
+1554-      }
+1555-    }
+1556-    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+1557-  }
+1558-
+1559-  AD::StartNoSharedReading();
+1560-
+1561-  /*--- loop over interior points ---*/
+1562-  SU2_OMP_FOR_DYN(omp_chunk_size)
+1563-  for (auto iPoint = 0ul; iPoint < nPointDomain; iPoint++) {
+1564-
+1565-    /*--- Set conserved & primitive variables  ---*/
+1566-    numerics->SetConservative(nodes->GetSolution(iPoint),  nullptr);
+1567-    numerics->SetPrimitive   (nodes->GetPrimitive(iPoint), nullptr);
+1568-
+1569-    /*--- Pass supplementary information to CNumerics ---*/
+1570-    numerics->SetdPdU(nodes->GetdPdU(iPoint),     nullptr);
+1571-    numerics->SetdTdU(nodes->GetdTdU(iPoint),     nullptr);
+1572-    numerics->SetdTvedU(nodes->GetdTvedU(iPoint), nullptr);
+1573-    numerics->SetEve(nodes->GetEve(iPoint),       nullptr);
+1574-    numerics->SetCvve(nodes->GetCvve(iPoint),     nullptr);
+1575-
+1576-    /*--- Set volume of the dual grid cell ---*/
+1577-    numerics->SetVolume(geometry->nodes->GetVolume(iPoint));
+1578-    numerics->SetCoord(geometry->nodes->GetCoord(iPoint), nullptr);
+1579-
+1580-    /*--- Compute finite rate chemistry ---*/
+1581-
+1582-    if(!monoatomic){
+1583-      if(!frozen){
+1584-        /*--- Compute the non-equilibrium chemistry ---*/
+1585-        auto residual = numerics->ComputeChemistry(config);
+1586-
+1587-        /*--- Check for errors before applying source to the linear system ---*/
+1588-        err = CNumerics::CheckResidualNaNs(implicit, nVar, residual);
+1589-
+1590-        /*--- Apply the chemical sources to the linear system ---*/
+1591-        if (!err) {
+1592-          LinSysRes.SubtractBlock(iPoint, residual);
+1593-          if (implicit)
+1594-            Jacobian.SubtractBlock2Diag(iPoint, residual.jacobian_i);
+1595-        } else
+1596-          eChm_local++;
+1597-      }
+1598-    }
+1599-
+1600-    /*--- Compute vibrational energy relaxation ---*/
+1601-    /// NOTE: Jacobians don't account for relaxation time derivatives
+1602-
+1603-    if (!monoatomic){
+1604-      auto residual = numerics->ComputeVibRelaxation(config);
+1605-
+1606-      /*--- Check for errors before applying source to the linear system ---*/
+1607-      err = CNumerics::CheckResidualNaNs(implicit, nVar, residual);
+1608-
+1609-      /*--- Apply the vibrational relaxation terms to the linear system ---*/
+1610-      if (!err) {
+1611-        LinSysRes.SubtractBlock(iPoint, residual);
+1612-        if (implicit)
+1613-          Jacobian.SubtractBlock2Diag(iPoint, residual.jacobian_i);
+1614-      } else
+1615-        eVib_local++;
+1616-    }
+1617-
+1618-    /*--- Compute axisymmetric source terms (if needed) ---*/
+1619-    if (axisymm) {
+1620-
+1621-      /*--- If necessary, set variables needed for viscous computation ---*/
+1622-      if (viscous) {
+1623-
+1624-        /*--- Set gradient of primitive variables ---*/
+1625-        numerics->SetPrimVarGradient(nodes->GetGradient_Primitive(iPoint), nullptr);
+1626-
+1627-        /*--- Set gradient of auxillary variables ---*/
+1628-        numerics->SetAuxVarGrad(nodes->GetAuxVarGradient(iPoint), nullptr);
+1629-
+1630-        /*--- Set diffusion coefficient ---*/
+1631-        numerics->SetDiffusionCoeff(nodes->GetDiffusionCoeff(iPoint), nullptr);
+1632-
+1633-        /*--- Laminar viscosity ---*/
+1634-        numerics->SetLaminarViscosity(nodes->GetLaminarViscosity(iPoint), 0.0);
+1635-
+1636-        /*--- Eddy viscosity ---*/
+1637-        numerics->SetEddyViscosity(nodes->GetEddyViscosity(iPoint), 0.0);
+1638-
+1639-        /*--- Thermal conductivity ---*/
+1640-        numerics->SetThermalConductivity(nodes->GetThermalConductivity(iPoint), 0.0);
+1641-
+1642-        /*--- Vib-el. thermal conductivity ---*/
+1643-        numerics->SetThermalConductivity_ve(nodes->GetThermalConductivity_ve(iPoint), 0.0);
+1644-
+1645-        /*--- Set turbulence kinetic energy ---*/
+1646-        if (rans){
+1647-          CVariable* turbNodes = solver_container[TURB_SOL]->GetNodes();
+1648-          numerics->SetTurbKineticEnergy(turbNodes->GetSolution(iPoint,0), 0.0);
+1649-        }
+1650-      }
+1651-
+1652-      auto residual = numerics->ComputeAxisymmetric(config);
+1653-
+1654-      /*--- Check for errors before applying source to the linear system ---*/
+1655-      err = CNumerics::CheckResidualNaNs(implicit, nVar, residual);
+1656-
+1657-      /*--- Apply the update to the linear system ---*/
+1658-      if (!err) {
+1659-        if (SU2_MPI::GetSize() == 1 && omp_get_max_threads() == 1) {
+1660-          su2double localMass = 0.0;
+1661-
+1662-          for (unsigned short iSpecies = 0;
+1663-               iSpecies < nSpecies; ++iSpecies) {
+1664-            localMass += residual[iSpecies];
+1665-          }
+1666-
+1667-          rev17bAxisMassSum += localMass;
+1668-          rev17bAxisMassAbs += fabs(localMass);
+1669-
+1670-          const su2double radius =
+1671-              geometry->nodes->GetCoord(iPoint)[1];
+1672-
+1673-          rev17gAxisSource +=
+1674-              2.0 * PI_NUMBER * radius * localMass;
+1675-
+1676-          if (fabs(radius) < 1.0e-12)
+1677-            ++rev17bAxisNodes;
+1678-          else
+1679-            ++rev17bOffAxisNodes;
+1680-        }
+1681-
+1682-        LinSysRes.AddBlock(iPoint, residual);
+1683-        if (implicit)
+1684-          Jacobian.AddBlock2Diag(iPoint, residual.jacobian_i);
+1685-      } else
+1686-        eAxi_local++;
+1687-    }
+1688-    
+1689-    /*--- Arc Joule heat source, added to the total-energy equation ---*/
+1690-    if (vol_heat) {
+1691-      const su2double Volume = geometry->nodes->GetVolume(iPoint);
+1692-      const su2double Qarc = ArcHeatSourceAmp * HeatSourceShape(config, geometry->nodes->GetCoord(iPoint));
+1693-
+1694-      LinSysRes(iPoint, nSpecies + nDim) -= Qarc * Volume;
+1695-    }
+1696-    
+1697-  }
+1698-  END_SU2_OMP_FOR
+1699-
+1700-  AD::EndNoSharedReading();
+1701-
+1702-  /*--- REV17B_AXISYM_MASS: diagnostic only. ---*/
+1703-  if (axisymm && SU2_MPI::GetSize() == 1 &&
+1704-      omp_get_max_threads() == 1) {
+1705-    std::cout << "[REV17B_AXISYM_MASS]"
+1706-              << " Sum=" << rev17bAxisMassSum
+1707-              << " Abs=" << rev17bAxisMassAbs
+1708-              << " AxisNodes=" << rev17bAxisNodes
+1709-              << " OffAxisNodes=" << rev17bOffAxisNodes
+1710-              << std::endl;
+1711-
+1712-    std::cout << "[REV17G_AXISYM_SOURCE]"
+1713-              << " Weighted_g_s="
+1714-              << 1000.0 * rev17gAxisSource
+1715-              << std::endl;
+1716-  }
+1717-
+1718-  /*--- Checking for NaN ---*/
+1719-  unsigned long eAxi_global = eAxi_local;
+1720-  unsigned long eChm_global = eChm_local;
+1721-  unsigned long eVib_global = eVib_local;
+1722-
+1723-  //THIS IS NO FUN
+1724-  if ((eAxi_global != 0) ||
+1725-      (eChm_global != 0) ||
+1726-      (eVib_global != 0)) {
+1727-    cout << "Warning!! Instances of NaN in the following source terms: " << endl;
+1728-    cout << "Axisymmetry: " << eAxi_global << endl;
+1729-    cout << "Chemical:    " << eChm_global << endl;
+1730-    cout << "Vib. Relax:  " << eVib_global << endl;
+1731-  }
+1732-}
+1733-
+1734-void CNEMOEulerSolver::ExplicitRK_Iteration(CGeometry *geometry, CSolver **solver_container,
+1735-                                            CConfig *config, unsigned short iRKStep) {
+1736-  SU2_ZONE_SCOPED
+1737-
+1738-  /*--- REV17A: diagnostic of assembled species mass residuals.
+1739-        Initial serial test; no changes to the numerical solution. ---*/
+1740-  if (iRKStep == 0 && SU2_MPI::GetSize() == 1) {
+1741-
+1742-    su2double massResidualSum = 0.0;
+1743-    su2double massResidualAbs = 0.0;
+1744-    su2double massResidualEffectiveSum = 0.0;
+1745-    su2double massResidualEffectiveAbs = 0.0;
+1746-
+1747-    for (unsigned long iPoint = 0; iPoint < nPointDomain; ++iPoint) {
+1748-
+1749-      const su2double* residual = LinSysRes.GetBlock(iPoint);
+1750-      const su2double* trunc = nodes->GetResTruncError(iPoint);
+1751-
+1752-      su2double localMassResidual = 0.0;
+1753-      su2double localMassResidualEffective = 0.0;
+1754-
+1755-      for (unsigned short iSpecies = 0; iSpecies < nSpecies; ++iSpecies) {
+1756-        localMassResidual += residual[iSpecies];
+1757-        localMassResidualEffective += residual[iSpecies] + trunc[iSpecies];
+1758-      }
+1759-
+1760-      massResidualSum += localMassResidual;
+1761-      massResidualAbs += fabs(localMassResidual);
+1762-
+1763-      massResidualEffectiveSum += localMassResidualEffective;
+1764-      massResidualEffectiveAbs += fabs(localMassResidualEffective);
+1765-    }
+1766-
+1767-    std::cout
+1768-      << "[REV17A_MASS_RESIDUAL]"
+1769-      << " Sum=" << massResidualSum
+1770-      << " Abs=" << massResidualAbs
+1771-      << " EffectiveSum=" << massResidualEffectiveSum
+1772-      << " EffectiveAbs=" << massResidualEffectiveAbs
+1773-      << std::endl;
+1774-  }
+1775-
+1776-  /*--- REV17G: weighted total mass residual ---*/
+1777-  if (config->GetAxisymmetric() &&
+1778-      SU2_MPI::GetSize() == 1 &&
+1779-      omp_get_max_threads() == 1) {
+1780-
+1781-    su2double weightedTotal = 0.0;
+1782-    su2double weightedAbs = 0.0;
+1783-    su2double weightedEffective = 0.0;
+1784-    su2double weightedEffectiveAbs = 0.0;
+1785-
+1786-    for (unsigned long iPoint = 0;
+1787-         iPoint < nPointDomain; ++iPoint) {
+1788-
+1789-      const su2double* res =
+1790-          LinSysRes.GetBlock(iPoint);
+1791-
+========== AXISYMMETRIC SOURCE ==========
+170:CNumerics::ResidualType<> CSource_NEMO::ComputeAxisymmetric(const CConfig *config) {
+171-
+172-  /*--- Rename for convenience ---*/
+173-  const auto Ds = Diffusion_Coeff_i;
+174-  const auto GV = PrimVar_Grad_i;
+175-  const su2double ktr = Thermal_Conductivity_i;
+176-  const su2double kve = Thermal_Conductivity_ve_i;
+177-  const su2double rho = V_i[RHO_INDEX];
+178-  const su2double RuSI = UNIVERSAL_GAS_CONSTANT;
+179-  const su2double Ru = 1000.0*RuSI;
+180-  const su2double rhou = U_i[nSpecies];
+181-  const su2double rhov = U_i[nSpecies+1];
+182-  const su2double H = V_i[H_INDEX];
+183-  const su2double rhoEve = U_i[nVar-1];
+184-  const auto& Ms = fluidmodel->GetSpeciesMolarMass();
+185-  const auto& hs = fluidmodel->ComputeSpeciesEnthalpy(V_i[T_INDEX], V_i[TVE_INDEX], eve_i );
+186-
+187-  const bool viscous = config->GetViscous();
+188-  const bool rans = (config->GetKind_Turb_Model() != TURB_MODEL::NONE);
+189-
+190-  /*--- Initialize residual and Jacobian arrays ---*/
+191-  for (auto iVar = 0ul; iVar < nVar; iVar++) residual[iVar] = 0.0;
+192-
+193-  /*--- Calculate inverse of y coordinate ---*/
+194-  su2double yinv = 0.0;
+195-  if (Coord_i[1]!= 0.0) yinv = 1.0/Coord_i[1];
+196-  else yinv = 0.0;
+197-
+198-  /*--- Rename mass flux for convenience ---*/
+199-  for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+200-    Y[iSpecies] = V_i[RHOS_INDEX+iSpecies] / rho;
+201-
+202-  /*--- Compute residual for inviscid axisym flow---*/
+203-  for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+204-    residual[iSpecies] = yinv*rhov*Y[iSpecies]*Volume;
+205-  residual[nSpecies]   = yinv*rhov*rhou/rho*Volume;
+206-  residual[nSpecies+1] = yinv*rhov*rhov/rho*Volume;
+207-  residual[nSpecies+2] = yinv*rhov*H*Volume;
+208-  residual[nSpecies+3] = yinv*rhov*rhoEve/rho*Volume;
+209-
+210-  /*---Compute Jacobian for inviscid axisym flow ---*/
+211-  if (implicit) {
+212-
+213-    /*--- Initialize matrices ---*/
+214-    for (auto iVar = 0ul; iVar < nVar; iVar++)
+215-      for (auto jVar = 0ul; jVar < nVar; jVar++)
+216-        jacobian[iVar][jVar] = 0.0;
+217-
+218-    for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+219-      for (auto jSpecies = 0ul; jSpecies < nSpecies; jSpecies++)
+220-        dYdr[iSpecies][jSpecies] = 0.0;
+221-
+222-    /*--- Calculate additional quantities ---*/
+223-    for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++) {
+224-      for (auto jSpecies = 0ul; jSpecies < nSpecies; jSpecies++) {
+225-        dYdr[iSpecies][jSpecies] += -1/rho*Y[iSpecies];
+226-      }
+227-      dYdr[iSpecies][iSpecies] += 1/rho;
+228-    }
+229-
+230-    /*--- Populate Jacobian ---*/
+231-
+232-    // Species density
+233-    for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++) {
+234-      for (auto jSpecies = 0ul; jSpecies < nSpecies; jSpecies++) {
+235-        jacobian[iSpecies][jSpecies] = dYdr[iSpecies][jSpecies]*rhov;
+236-      }
+237-      jacobian[iSpecies][nSpecies+1] = Y[iSpecies];
+238-    }
+239-
+240-    // X-momentum
+241-    for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+242-      jacobian[nSpecies][iSpecies] = -rhou*rhov/(rho*rho);
+243-    jacobian[nSpecies][nSpecies]   = rhov/rho;
+244-    jacobian[nSpecies][nSpecies+1] = rhou/rho;
+245-
+246-    // Y-momentum
+247-    for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+248-     jacobian[nSpecies+1][iSpecies] = -rhov*rhov/(rho*rho);
+249-    jacobian[nSpecies+1][nSpecies+1] = 2*rhov/rho;
+250-
+251-    // Energy
+252-    for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+253-      jacobian[nSpecies+nDim][iSpecies]      = -H*rhov/rho + dPdU_i[iSpecies]*rhov/rho;
+254-    jacobian[nSpecies+nDim][nSpecies]        = dPdU_i[nSpecies]*rhov/rho;
+255-    jacobian[nSpecies+nDim][nSpecies+1]      = H + dPdU_i[nSpecies+1]*rhov/rho;
+256-    jacobian[nSpecies+nDim][nSpecies+nDim]   = (1+dPdU_i[nSpecies+nDim])*rhov/rho;
+257-    jacobian[nSpecies+nDim][nSpecies+nDim+1] = dPdU_i[nSpecies+nDim+1]*rhov/rho;
+258-
+259-    // Vib-el energy
+260-    for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+261-      jacobian[nSpecies+nDim+1][iSpecies] = -rhoEve*rhov/(rho*rho);
+262-    jacobian[nSpecies+nDim+1][nSpecies+1] = rhoEve/rho;
+263-    jacobian[nSpecies+nDim+1][nSpecies+nDim+1] = rhov/rho;
+264-
+265-    for (auto iVar = 0ul; iVar < nVar; iVar++)
+266-      for (auto jVar = 0ul; jVar < nVar; jVar++)
+267-        jacobian[iVar][jVar] *= yinv*Volume;
+268-  }
+269-
+270-  /*--- Compute residual for viscous portion of axisym flow ---*/
+271-  if (viscous) {
+272-    if (!rans){ turb_ke_i = 0.0; }
+273-
+274-    su2double Vector = 0.0;
+275-    for (auto iSpecies = 0ul; iSpecies < nHeavy; iSpecies++)
+276-      Vector += rho*Ds[iSpecies]*GV[RHOS_INDEX+iSpecies][1];
+277-
+278-    su2double Mass = 0.0;
+279-    for (auto iSpecies=0ul; iSpecies<nSpecies; iSpecies++)
+280-      Mass += V_i[iSpecies]/rho*Ms[iSpecies];
+281-
+282-    const su2double heat_capacity_cp_i   = V_i[RHOCVTR_INDEX]/rho + Ru/Mass;
+283-    const su2double total_viscosity_i    = Laminar_Viscosity_i + Eddy_Viscosity_i;
+284-    const su2double total_conductivity_i = ktr + kve + heat_capacity_cp_i*Eddy_Viscosity_i/Prandtl_Turb;
+285-    const su2double u                    = V_i[VEL_INDEX];
+286-    const su2double v                    = V_i[VEL_INDEX+1];
+287-    const su2double qy_t                 = -total_conductivity_i*GV[T_INDEX][1];
+288-    const su2double qy_ve                = -kve*GV[TVE_INDEX][1];
+289-
+290-    /*--- Enthalpy and vib-el energy transport due to y-direction diffusion---*/
+291-    su2double sumJhs_y, sumJeve_y;
+292-    sumJhs_y = sumJeve_y = 0.0;
+293-    for (auto iSpecies = 0ul; iSpecies < nHeavy; iSpecies++) {
+294-      sumJhs_y  += -(rho*Ds[iSpecies]*GV[RHOS_INDEX+iSpecies][1] - V_i[RHOS_INDEX+iSpecies]*Vector) * hs[iSpecies];
+295-      sumJeve_y += -(rho*Ds[iSpecies]*GV[RHOS_INDEX+iSpecies][1] - V_i[RHOS_INDEX+iSpecies]*Vector) * eve_i[iSpecies];
+296-    }
+297-
+298-    for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+299-      residual[iSpecies] -= 0.0;
+300-    residual[nSpecies] -= Volume*(yinv*total_viscosity_i*(GV[nSpecies+2][1]+GV[nSpecies+3][0])
+301-                                                         -TWO3*AuxVar_Grad_i[0][0]);
+302-    residual[nSpecies+1] -= Volume*(yinv*total_viscosity_i*2*(GV[nSpecies+3][1]-v*yinv)
+303-                                                             -TWO3*AuxVar_Grad_i[0][1]);
+304-    residual[nSpecies+2] -= Volume*(yinv*(-sumJhs_y + total_viscosity_i*(u*(GV[nSpecies+3][0]+GV[nSpecies+2][1])
+305-                                                                        +v*TWO3*(2*GV[nSpecies+3][1]-GV[nSpecies+2][0]
+306-                                                                        -v*yinv+rho*turb_ke_i))-qy_t)
+307-                                                                        -TWO3*(AuxVar_Grad_i[1][1]+AuxVar_Grad_i[2][0]));
+308-    residual[nSpecies+3] -= Volume*(yinv*(-sumJeve_y -qy_ve));
+309-  }
+310-
+311-  return ResidualType<>(residual, jacobian, nullptr);
+312-}
+========== AXISYMMETRIC STRESS ==========
+#pragma once
+
+namespace AxisymmetricStress {
+
+template<class Scalar>
+inline Scalar RadialStrain(
+    const Scalar& radius,
+    const Scalar& ur,
+    const Scalar& dur_dr)
+{
+    if (radius > 1.0e-14)
+        return ur / radius;
+
+    return dur_dr;
+}
+
+template<class Scalar>
+inline Scalar DiagonalCorrection(
+    const Scalar& mu,
+    const Scalar& chi)
+{
+    return -(2.0/3.0)*mu*chi;
+}
+
+template<class Scalar>
+inline Scalar HoopStress(
+    const Scalar& mu,
+    const Scalar& duz_dz,
+    const Scalar& dur_dr,
+    const Scalar& chi)
+{
+    const Scalar div_axi =
+        duz_dz + dur_dr + chi;
+
+    return 2.0*mu*chi
+         - (2.0/3.0)*mu*div_axi;
+}
+
+template<class Matrix, class Scalar>
+inline void CorrectPlanarStress(
+    Matrix& tau,
+    const Scalar& mu,
+    const Scalar& chi)
+{
+    const Scalar correction =
+        DiagonalCorrection(mu, chi);
+
+    tau[0][0] += correction;
+    tau[1][1] += correction;
+}
+
+}
+========== GAUSSIAN HEAT SOURCE ==========
+62:su2double ArcHeatSourceShape(const CConfig* config, const su2double* Coord) {
+122:su2double HeatSourceShape(const CConfig* config, const su2double* Coord) {
+125:    case HEAT_SOURCE_MODEL::TANH_DECAY:   return ArcHeatSourceShape(config, Coord);
+1472:  const bool vol_heat = config->GetHeatSource();
+1498:  if (vol_heat && ArcHeatSourceAmp < 0.0) {
+1523:      su2double shapeIntegral_local = 0.0, shapeIntegral = 0.0;
+1527:        shapeIntegral_local += HeatSourceShape(config, Coord) * geometry->nodes->GetVolume(iPoint) * weight;
+1529:      SU2_MPI::Allreduce(&shapeIntegral_local, &shapeIntegral, 1, MPI_DOUBLE, MPI_SUM, SU2_MPI::GetComm());
+1532:      if ((Power > 0.0) && (shapeIntegral <= 0.0))
+1535:      ArcHeatSourceAmp = (Power > 0.0) ? Power / shapeIntegral : config->GetHeatSource_Val();
+1551:        cout << "    amplitude = " << ArcHeatSourceAmp << " W/m^3, V_eff = " << shapeIntegral
+1553:             << ArcHeatSourceAmp * shapeIntegral << (axisymm ? " W" : " W/m") << endl;
+1690:    if (vol_heat) {
+1692:      const su2double Qarc = ArcHeatSourceAmp * HeatSourceShape(config, geometry->nodes->GetCoord(iPoint));
+1694:      LinSysRes(iPoint, nSpecies + nDim) -= Qarc * Volume;

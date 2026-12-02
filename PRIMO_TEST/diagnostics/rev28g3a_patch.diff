@@ -1,0 +1,231 @@
+--- SU2_CFD/src/solvers/CNEMOEulerSolver.cpp.before_REV28G3A	2026-12-01 18:05:03.533234499 +0100
++++ SU2_CFD/src/solvers/CNEMOEulerSolver.cpp	2026-12-01 21:28:55.636869168 +0100
+@@ -1850,6 +1850,43 @@
+     END_SU2_OMP_SAFE_GLOBAL_ACCESS
+   }
+ 
++
++  /*--- REV28G3A: physical VT source diagnostic ---*/
++
++  const bool rev28g3aEnabled =
++      AxisGeoLoaded &&
++      std::getenv("SU2_REV28G_VT") != nullptr;
++
++  unsigned long rev28g3aNodes = 0;
++  unsigned long rev28g3aAxisNodes = 0;
++  unsigned long rev28g3aNonzero = 0;
++
++  long double rev28g3aWeighted = 0.0;
++  long double rev28g3aExact = 0.0;
++  long double rev28g3aAxis = 0.0;
++  long double rev28g3aL1 = 0.0;
++  long double rev28g3aDifferenceL1 = 0.0;
++
++  double rev28g3aMin = 0.0;
++  double rev28g3aMax = 0.0;
++  double rev28g3aMaxNode = 0.0;
++  double rev28g3aMaxOther = 0.0;
++  double rev28g3aMaxScaleError = 0.0;
++
++  if (rev28g3aEnabled) {
++
++    if (!axisymm || implicit || monoatomic ||
++        !frozen || nDim != 2 ||
++        nSpecies != 3 ||
++        nPoint != nPointDomain ||
++        config->GetVTTransferResidualLimiting()) {
++
++      SU2_MPI::Error(
++          "REV28G3A: unsupported configuration",
++          CURRENT_FUNCTION);
++    }
++  }
++
+   AD::StartNoSharedReading();
+ 
+   /*--- loop over interior points ---*/
+@@ -1900,6 +1937,135 @@
+       /*--- Check for errors before applying source to the linear system ---*/
+       err = CNumerics::CheckResidualNaNs(implicit, nVar, residual);
+ 
++      if (rev28g3aEnabled) {
++
++        if (err) {
++          SU2_MPI::Error(
++              "REV28G3A: invalid original VT residual",
++              CURRENT_FUNCTION);
++        }
++
++        const auto globalID =
++            geometry->nodes->GetGlobalIndex(iPoint);
++
++        const double area2D =
++            geometry->nodes->GetVolume(iPoint);
++
++        const double volumeAxi =
++            AxisGeo.GetVolume(globalID);
++
++        const double radius =
++            geometry->nodes->GetCoord(iPoint)[1];
++
++        const unsigned short iEve =
++            nSpecies + nDim + 1;
++
++        if (!(area2D > 0.0) ||
++            !(volumeAxi > 0.0) ||
++            !std::isfinite(area2D) ||
++            !std::isfinite(volumeAxi)) {
++
++          SU2_MPI::Error(
++              "REV28G3A: invalid control volume",
++              CURRENT_FUNCTION);
++        }
++
++        const double oldSource = residual[iEve];
++
++        const double omega =
++            oldSource / area2D;
++
++        const double weightedSource =
++            oldSource * 2.0 *
++            std::acos(-1.0) * radius;
++
++        const double exactSource =
++            omega * volumeAxi;
++
++        const double scaledSource =
++            oldSource * (volumeAxi / area2D);
++
++        if (!std::isfinite(omega) ||
++            !std::isfinite(weightedSource) ||
++            !std::isfinite(exactSource) ||
++            !std::isfinite(scaledSource)) {
++
++          SU2_MPI::Error(
++              "REV28G3A: non-finite VT source",
++              CURRENT_FUNCTION);
++        }
++
++        const double scaleRef =
++            std::max(
++                std::max(std::abs(exactSource),
++                         std::abs(scaledSource)),
++                1.0e-300);
++
++        const double scaleError =
++            std::abs(exactSource - scaledSource)
++            / scaleRef;
++
++        rev28g3aMaxScaleError =
++            std::max(rev28g3aMaxScaleError,
++                     scaleError);
++
++        for (unsigned short v = 0; v < nVar; ++v) {
++
++          if (v == iEve) continue;
++
++          const double other = residual[v];
++
++          if (!std::isfinite(other) || other != 0.0) {
++
++            SU2_MPI::Error(
++                "REV28G3A: unexpected non-VT source",
++                CURRENT_FUNCTION);
++          }
++
++          rev28g3aMaxOther =
++              std::max(rev28g3aMaxOther,
++                       std::abs(other));
++        }
++
++        if (rev28g3aNodes == 0) {
++
++          rev28g3aMin = omega;
++          rev28g3aMax = omega;
++
++        } else {
++
++          rev28g3aMin =
++              std::min(rev28g3aMin, omega);
++
++          rev28g3aMax =
++              std::max(rev28g3aMax, omega);
++        }
++
++        ++rev28g3aNodes;
++
++        if (omega != 0.0)
++          ++rev28g3aNonzero;
++
++        rev28g3aWeighted += weightedSource;
++        rev28g3aExact += exactSource;
++        rev28g3aL1 += std::abs(exactSource);
++
++        rev28g3aDifferenceL1 +=
++            std::abs(exactSource - weightedSource);
++
++        rev28g3aMaxNode =
++            std::max(rev28g3aMaxNode,
++                     std::abs(exactSource));
++
++        if (std::abs(radius) < 1.0e-14) {
++
++          ++rev28g3aAxisNodes;
++          rev28g3aAxis += exactSource;
++        }
++      }
++
++
++
+       /*--- Apply the vibrational relaxation terms to the linear system ---*/
+       if (!err) {
+         LinSysRes.SubtractBlock(iPoint, residual);
+@@ -2113,6 +2279,48 @@
+ 
+   AD::EndNoSharedReading();
+ 
++  if (rev28g3aEnabled) {
++
++    cout << "[REV28G3A_VT]"
++         << " Nodes=" << rev28g3aNodes
++         << " AxisNodes=" << rev28g3aAxisNodes
++         << " NonzeroNodes=" << rev28g3aNonzero
++         << " VTMin_Wm3=" << rev28g3aMin
++         << " VTMax_Wm3=" << rev28g3aMax
++         << endl;
++
++    cout << "[REV28G3A_POWER]"
++         << " Weighted_W=" << rev28g3aWeighted
++         << " Exact_W=" << rev28g3aExact
++         << " Axis_W=" << rev28g3aAxis
++         << " L1_W=" << rev28g3aL1
++         << " DifferenceL1_W=" << rev28g3aDifferenceL1
++         << " MaxNode_W=" << rev28g3aMaxNode
++         << endl;
++
++    cout << "[REV28G3A_CHECK]"
++         << " MaxScaleError=" << rev28g3aMaxScaleError
++         << " MaxOtherSource=" << rev28g3aMaxOther
++         << " TotalEnergySource_W=0"
++         << " Limiter=OFF"
++         << " Chemistry=FROZEN"
++         << endl;
++
++    if (rev28g3aNodes != nPointDomain ||
++        rev28g3aMaxScaleError > 1.0e-12 ||
++        rev28g3aMaxOther != 0.0) {
++
++      SU2_MPI::Error(
++          "REV28G3A: physical VT validation failed",
++          CURRENT_FUNCTION);
++    }
++
++    cout << "[REV28G3A] PHYSICAL VT SOURCE PASSED"
++         << endl;
++  }
++
++
++
+   /*--- REV17B_AXISYM_MASS: diagnostic only. ---*/
+   if (axisymm && SU2_MPI::GetSize() == 1 &&
+       omp_get_max_threads() == 1) {

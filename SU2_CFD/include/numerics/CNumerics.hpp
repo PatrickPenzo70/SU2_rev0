@@ -971,6 +971,27 @@ public:
     Coord_j = val_coord_j;
   }
 
+  /*--- REV28E3B: cylindrical viscous flux ---*/
+
+private:
+
+  bool PhysicalAxisymmetricViscous_REV28E = false;
+
+public:
+
+  inline void SetPhysicalAxisymmetricViscous_REV28E(
+      bool enabled) {
+
+    PhysicalAxisymmetricViscous_REV28E = enabled;
+  }
+
+  inline bool GetPhysicalAxisymmetricViscous_REV28E()
+      const {
+
+    return PhysicalAxisymmetricViscous_REV28E;
+  }
+
+
   /*!
    * \brief Set the velocity of the computational grid.
    * \param[in] val_gridvel_i - Grid velocity of the point i.

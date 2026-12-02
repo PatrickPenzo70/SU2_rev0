@@ -1,0 +1,347 @@
+--- SU2_CFD/src/solvers/CNEMOEulerSolver.cpp.before_REV28G3B	2026-12-01 21:28:55.636869168 +0100
++++ SU2_CFD/src/solvers/CNEMOEulerSolver.cpp	2026-12-01 22:16:01.466403820 +0100
+@@ -1887,6 +1887,344 @@
+     }
+   }
+ 
++
++  /*--- REV28G3B: independent chemical source test ---*/
++
++#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
++
++  static bool rev28g3bDone = false;
++
++  if (std::getenv("SU2_REV28G_CHEM") != nullptr &&
++      !rev28g3bDone) {
++
++    if (!AxisGeoLoaded || !axisymm ||
++        implicit || !frozen ||
++        nDim != 2 || nSpecies != 3 ||
++        nPoint != nPointDomain) {
++
++      SU2_MPI::Error(
++          "REV28G3B: unsupported configuration",
++          CURRENT_FUNCTION);
++    }
++
++    /*--- Independent mixture with active chemistry ---*/
++
++    Mutation::MixtureOptions opt("ArH2_87_13");
++
++    opt.setStateModel("ChemNonEqTTv");
++    opt.setMechanism("ArH2_neutral_min");
++
++    Mutation::Mixture testMix(opt);
++
++    const double temperaturesTest[6][2] = {
++        {300.0,   300.0},
++        {1000.0,  1000.0},
++        {3000.0,  3000.0},
++        {5000.0,  7000.0},
++        {8000.0, 10000.0},
++        {12000.0,15000.0}
++    };
++
++    const double alphas[3] = {
++        1.0e-12,
++        0.5,
++        1.0 - 1.0e-12
++    };
++
++    const double Ptest = 101325.0;
++    const double Rgas = 8.31446261815324;
++
++    double molarMass[3];
++
++    for (unsigned short k = 0; k < 3; ++k)
++      molarMass[k] = testMix.speciesMw(k);
++
++    /*--- Verify species ordering and SI molar masses ---*/
++
++    if (std::abs(molarMass[0] - 0.039948) > 1.0e-4 ||
++        std::abs(molarMass[1] - 0.002016) > 1.0e-5 ||
++        std::abs(molarMass[2] - 0.001008) > 1.0e-5) {
++
++      SU2_MPI::Error(
++          "REV28G3B: unexpected species ordering",
++          CURRENT_FUNCTION);
++    }
++
++    unsigned long cases = 0;
++    unsigned long dissociation = 0;
++    unsigned long recombination = 0;
++    unsigned long zeroCases = 0;
++
++    double maxMassError = 0.0;
++    double maxScaleError = 0.0;
++    double maxArError = 0.0;
++    double maxIntegratedError = 0.0;
++
++    const auto oldPrecision = cout.precision();
++    cout.precision(16);
++
++    for (unsigned short it = 0; it < 6; ++it) {
++
++      double temps[2] = {
++          temperaturesTest[it][0],
++          temperaturesTest[it][1]
++      };
++
++      for (const double alpha : alphas) {
++
++        const double moleAmounts[3] = {
++            40.0,
++            8.0 * (1.0 - alpha),
++            16.0 * alpha
++        };
++
++        const double ntotal =
++            moleAmounts[0] +
++            moleAmounts[1] +
++            moleAmounts[2];
++
++        const double concentration =
++            Ptest / (Rgas * temps[0]);
++
++        double rhosTest[3];
++
++        for (unsigned short k = 0; k < 3; ++k) {
++
++          rhosTest[k] =
++              concentration *
++              moleAmounts[k] / ntotal *
++              molarMass[k];
++        }
++
++        testMix.setState(rhosTest, temps, 1);
++
++        double omega[3] = {0.0, 0.0, 0.0};
++
++        testMix.netProductionRates(omega);
++
++        for (unsigned short k = 0; k < 3; ++k) {
++
++          if (!std::isfinite(omega[k])) {
++
++            SU2_MPI::Error(
++                "REV28G3B: non-finite reaction rate",
++                CURRENT_FUNCTION);
++          }
++        }
++
++        const double massSum =
++            omega[0] + omega[1] + omega[2];
++
++        const double massL1 =
++            std::abs(omega[0]) +
++            std::abs(omega[1]) +
++            std::abs(omega[2]);
++
++        const double massError =
++            std::abs(massSum) /
++            std::max(massL1, 1.0e-300);
++
++        const double arError =
++            std::abs(omega[0]) /
++            std::max(massL1, 1.0e-300);
++
++        maxMassError =
++            std::max(maxMassError, massError);
++
++        maxArError =
++            std::max(maxArError, arError);
++
++        const char* direction = "ZERO";
++
++        if (omega[1] < 0.0 && omega[2] > 0.0) {
++
++          ++dissociation;
++          direction = "DISSOCIATION";
++
++        } else if (omega[1] > 0.0 &&
++                   omega[2] < 0.0) {
++
++          ++recombination;
++          direction = "RECOMBINATION";
++
++        } else if (massL1 == 0.0) {
++
++          ++zeroCases;
++
++        } else {
++
++          SU2_MPI::Error(
++              "REV28G3B: inconsistent reaction signs",
++              CURRENT_FUNCTION);
++        }
++
++        long double exact[3] = {0.0, 0.0, 0.0};
++        long double weighted[3] = {0.0, 0.0, 0.0};
++        long double axis[3] = {0.0, 0.0, 0.0};
++
++        unsigned long axisNodes = 0;
++
++        /*--- Integrate controlled uniform state ---*/
++
++        for (unsigned long i = 0;
++             i < nPointDomain; ++i) {
++
++          const auto gid =
++              geometry->nodes->GetGlobalIndex(i);
++
++          const double area =
++              geometry->nodes->GetVolume(i);
++
++          const double volume =
++              AxisGeo.GetVolume(gid);
++
++          const double radius =
++              geometry->nodes->GetCoord(i)[1];
++
++          if (!(area > 0.0) || !(volume > 0.0) ||
++              !std::isfinite(area) ||
++              !std::isfinite(volume)) {
++
++            SU2_MPI::Error(
++                "REV28G3B: invalid control volume",
++                CURRENT_FUNCTION);
++          }
++
++          const bool onAxis =
++              std::abs(radius) < 1.0e-14;
++
++          if (onAxis) ++axisNodes;
++
++          for (unsigned short k = 0; k < 3; ++k) {
++
++            const double source2D =
++                omega[k] * area;
++
++            const double sourceExact =
++                omega[k] * volume;
++
++            const double sourceScaled =
++                source2D * (volume / area);
++
++            const double sourceWeighted =
++                source2D * 2.0 *
++                std::acos(-1.0) * radius;
++
++            if (!std::isfinite(sourceExact) ||
++                !std::isfinite(sourceScaled) ||
++                !std::isfinite(sourceWeighted)) {
++
++              SU2_MPI::Error(
++                  "REV28G3B: invalid integrated source",
++                  CURRENT_FUNCTION);
++            }
++
++            const double ref =
++                std::max(
++                    std::max(std::abs(sourceExact),
++                             std::abs(sourceScaled)),
++                    1.0e-300);
++
++            const double scaleError =
++                std::abs(sourceExact - sourceScaled)
++                / ref;
++
++            maxScaleError =
++                std::max(maxScaleError, scaleError);
++
++            exact[k] += sourceExact;
++            weighted[k] += sourceWeighted;
++
++            if (onAxis)
++              axis[k] += sourceExact;
++          }
++        }
++
++        const long double integratedL1 =
++            std::abs(exact[0]) +
++            std::abs(exact[1]) +
++            std::abs(exact[2]);
++
++        const double integratedError =
++            std::abs(exact[0]+exact[1]+exact[2]) /
++            std::max(integratedL1, 1.0e-300L);
++
++        maxIntegratedError =
++            std::max(maxIntegratedError,
++                     integratedError);
++
++        ++cases;
++
++        cout << "[REV28G3B_CASE]"
++             << " Case=" << cases
++             << " Th_K=" << temps[0]
++             << " Tve_K=" << temps[1]
++             << " Alpha=" << alpha
++             << " P_Pa=" << Ptest
++             << " Direction=" << direction
++             << endl;
++
++        cout << "[REV28G3B_RATES]"
++             << " Ar_kgm3s=" << omega[0]
++             << " H2_kgm3s=" << omega[1]
++             << " H_kgm3s=" << omega[2]
++             << " MassError=" << massError
++             << endl;
++
++        cout << "[REV28G3B_INTEGRATED]"
++             << " Ar_kgs=" << exact[0]
++             << " H2_kgs=" << exact[1]
++             << " H_kgs=" << exact[2]
++             << " WeightedH2_kgs=" << weighted[1]
++             << " AxisH2_kgs=" << axis[1]
++             << " AxisH_kgs=" << axis[2]
++             << " AxisNodes=" << axisNodes
++             << " MassError=" << integratedError
++             << endl;
++
++        if (axisNodes != 391 ||
++            massError > 1.0e-12 ||
++            arError > 1.0e-12 ||
++            integratedError > 1.0e-12) {
++
++          SU2_MPI::Error(
++              "REV28G3B: mass conservation failed",
++              CURRENT_FUNCTION);
++        }
++      }
++    }
++
++    cout << "[REV28G3B_SUMMARY]"
++         << " Cases=" << cases
++         << " Dissociation=" << dissociation
++         << " Recombination=" << recombination
++         << " ZeroCases=" << zeroCases
++         << " MaxMassError=" << maxMassError
++         << " MaxArError=" << maxArError
++         << " MaxScaleError=" << maxScaleError
++         << " MaxIntegratedError=" << maxIntegratedError
++         << endl;
++
++    cout.precision(oldPrecision);
++
++    if (cases != 18 ||
++        dissociation == 0 ||
++        recombination == 0 ||
++        maxScaleError > 1.0e-12) {
++
++      SU2_MPI::Error(
++          "REV28G3B: chemical validation failed",
++          CURRENT_FUNCTION);
++    }
++
++    rev28g3bDone = true;
++
++    cout << "[REV28G3B] PHYSICAL CHEMISTRY PASSED"
++         << endl;
++  }
++
++#endif
++
+   AD::StartNoSharedReading();
+ 
+   /*--- loop over interior points ---*/

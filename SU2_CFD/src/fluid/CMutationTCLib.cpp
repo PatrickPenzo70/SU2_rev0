@@ -1,3 +1,7 @@
+#include <cmath>
+#include <iostream>
+#include <algorithm>
+#include <cmath>
 /*!
  * \file CMutationTCLib.cpp
  * \brief Source of the Mutation++ 2T nonequilibrium gas model.
@@ -142,6 +146,307 @@ vector<su2double>& CMutationTCLib::ComputeSpeciesCvVibEle(su2double val_T){
    return Cvves;
 }
 
+
+/*--- REV20C: thermodynamically consistent neutral dPdU ---*/
+
+void CMutationTCLib::ComputedPdU_MPP_Neutral(
+    const su2double* V,
+    su2double* val_dPdU) {
+
+  const unsigned short T_INDEX = nSpecies;
+  const unsigned short TVE_INDEX = nSpecies + 1;
+  const unsigned short VEL_INDEX = nSpecies + 2;
+
+  vector<su2double> local_rhos(nSpecies);
+
+  for (unsigned short s = 0; s < nSpecies; ++s)
+    local_rhos[s] = V[s];
+
+  const su2double Th = V[T_INDEX];
+  const su2double Tv = V[TVE_INDEX];
+
+  /*--- Synchronize the complete thermodynamic state ---*/
+
+  SetTDStateRhosTTv(local_rhos, Th, Tv);
+
+  /*--- Retain original formulation for ionized mixtures ---*/
+
+  if (ionization || nEl != 0) {
+    const auto local_eves = ComputeSpeciesEve(Tv);
+    CNEMOGas::ComputedPdU(V, local_eves, val_dPdU);
+    return;
+  }
+
+  /*--- Obtain energies and heat capacities from Mutation++ ---*/
+
+  mix->getEnergiesMass(es.data());
+  mix->getCvsMass(Cv_ks.data());
+
+  su2double B = 0.0;
+  su2double C = 0.0;
+  su2double vel2 = 0.0;
+
+  for (unsigned short s = 0; s < nSpecies; ++s) {
+
+    const su2double Rs = Ru / MolarMass[s];
+
+    B += local_rhos[s] * Rs;
+    C += local_rhos[s] * Cv_ks[s];
+  }
+
+  for (unsigned short d = 0; d < nDim; ++d)
+    vel2 += V[VEL_INDEX+d] * V[VEL_INDEX+d];
+
+  if (!(C > 0.0))
+    SU2_MPI::Error(
+        "REV20C: non-positive translational heat capacity.",
+        CURRENT_FUNCTION);
+
+  const su2double kappa = B / C;
+
+  /*--- Species density derivatives ---*/
+
+  for (unsigned short s = 0; s < nSpecies; ++s) {
+
+    const su2double Rs = Ru / MolarMass[s];
+
+    const su2double e_tr =
+        es[s] - es[nSpecies+s];
+
+    val_dPdU[s] =
+        Rs*Th + kappa*(0.5*vel2 - e_tr);
+  }
+
+  /*--- Momentum derivatives ---*/
+
+  for (unsigned short d = 0; d < nDim; ++d)
+    val_dPdU[nSpecies+d] =
+        -kappa*V[VEL_INDEX+d];
+
+  /*--- Total and V-E energy derivatives ---*/
+
+  val_dPdU[nSpecies+nDim] = kappa;
+
+  val_dPdU[nSpecies+nDim+1] = -kappa;
+}
+
+
+/*--- REV21A: independent finite-difference validation ---*/
+
+void CMutationTCLib::ValidatePressureDerivatives_REV21A(
+    const CConfig* config) {
+
+  if (ionization || nEl != 0 ||
+      nSpecies != 3 || nDim != 2)
+    return;
+
+  /*--- Independent thermodynamic object ---*/
+
+  CMutationTCLib test(config, nDim);
+
+  const unsigned short nv = nSpecies+nDim+2;
+  const unsigned short iE = nSpecies+nDim;
+  const unsigned short iVE = iE+1;
+
+  const su2double cases[][2] = {
+      {300.0,   300.0},
+      {1000.0,  1000.0},
+      {3000.0,  3000.0},
+      {5000.0,  7000.0},
+      {8000.0, 10000.0},
+      {12000.0, 15000.0}
+  };
+
+  const auto old_precision = std::cout.precision();
+  std::cout.precision(16);
+
+  for (unsigned short icase = 0; icase < 6; ++icase) {
+
+  const su2double Th = cases[icase][0];
+  const su2double Tv = cases[icase][1];
+
+  std::cout
+      << "[REV21B_CASE]"
+      << " Case=" << icase
+      << " Th=" << Th
+      << " Tve=" << Tv
+      << std::endl;
+
+
+  vector<su2double> rs(nSpecies, 0.0);
+
+  /*--- Controlled neutral test composition ---*/
+
+  rs[0] = 1.35;
+  rs[1] = 0.0135;
+  rs[2] = 0.000001;
+
+  const su2double rho = rs[0]+rs[1]+rs[2];
+
+  const su2double uz = 10.0;
+  const su2double ur = 2.0;
+
+  test.SetTDStateRhosTTv(rs, Th, Tv);
+
+  const auto emix = test.ComputeMixtureEnergies();
+
+  vector<su2double> U(nv, 0.0);
+  vector<su2double> V(nSpecies+nDim+8, 0.0);
+  vector<su2double> analytical(nv, 0.0);
+
+  for (unsigned short s = 0; s < nSpecies; ++s) {
+    U[s] = rs[s];
+    V[s] = rs[s];
+  }
+
+  U[nSpecies]   = rho*uz;
+  U[nSpecies+1] = rho*ur;
+
+  U[iE] = rho*(emix[0]+0.5*(uz*uz+ur*ur));
+  U[iVE] = rho*emix[1];
+
+  V[nSpecies]   = Th;
+  V[nSpecies+1] = Tv;
+  V[nSpecies+2] = uz;
+  V[nSpecies+3] = ur;
+
+  test.ComputedPdU_MPP_Neutral(
+      V.data(), analytical.data());
+
+  const su2double p0 = test.ComputePressure();
+
+  /*--- Reconstruct pressure from conservative state ---*/
+
+  auto pressureFromU =
+      [&](const vector<su2double>& Q) -> su2double {
+
+    vector<su2double> r(nSpecies, 0.0);
+
+    su2double density = 0.0;
+
+    for (unsigned short s = 0; s < nSpecies; ++s) {
+      r[s] = Q[s];
+      density += r[s];
+    }
+
+    su2double momentum2 = 0.0;
+
+    for (unsigned short d = 0; d < nDim; ++d)
+      momentum2 += Q[nSpecies+d]*Q[nSpecies+d];
+
+    const su2double kinetic =
+        0.5*momentum2/density;
+
+    /*--- Reset inversion starting state ---*/
+
+    test.SetTDStateRhosTTv(rs, Th, Tv);
+
+    const auto temps = test.ComputeTemperatures(
+        r, Q[iE], Q[iVE], kinetic, Tv);
+
+    test.SetTDStateRhosTTv(
+        r, temps[0], temps[1]);
+
+    return test.ComputePressure();
+  };
+
+  const su2double p_reconstructed = pressureFromU(U);
+
+  std::cout
+      << "[REV21A_BASE]"
+      << " Th=" << Th
+      << " Tve=" << Tv
+      << " rho=" << rho
+      << " p0=" << p0
+      << " p_reconstructed=" << p_reconstructed
+      << " rhoE=" << U[iE]
+      << " rhoEve=" << U[iVE]
+      << std::endl;
+
+  const char* names[] = {
+      "rho_Ar", "rho_H2", "rho_H",
+      "rho_uz", "rho_ur", "rho_E", "rho_Eve"
+  };
+
+  const su2double factors[] = {
+      1.0e-3, 1.0e-4, 1.0e-5
+  };
+
+  for (unsigned short j = 0; j < nv; ++j) {
+
+    for (const auto factor : factors) {
+
+      su2double scale = fabs(U[j]);
+
+      if (j >= nSpecies && j < iE)
+        scale = std::max(scale, rho);
+
+      if (j == iE)
+        scale = std::max(scale, p0);
+
+      if (j == iVE)
+        scale = fabs(U[j]);
+
+      const su2double delta = factor*scale;
+
+      if (!(delta > 0.0)) {
+        std::cout
+            << "[REV21A_SKIP]"
+            << " Variable=" << names[j]
+            << " Reason=zero_perturbation"
+            << std::endl;
+        continue;
+      }
+
+      vector<su2double> Up = U;
+      vector<su2double> Um = U;
+
+      Up[j] += delta;
+      Um[j] -= delta;
+
+      const su2double pp = pressureFromU(Up);
+      const su2double pm = pressureFromU(Um);
+
+      const su2double numerical =
+          (pp-pm)/(2.0*delta);
+
+      const su2double abs_error =
+          fabs(numerical-analytical[j]);
+
+      const su2double denominator =
+          std::max(
+              std::max(fabs(numerical),
+                       fabs(analytical[j])),
+              su2double(1.0e-30));
+
+      const su2double rel_error =
+          abs_error/denominator;
+
+      std::cout
+          << "[REV21A_FD]"
+          << " Variable=" << names[j]
+          << " Factor=" << factor
+          << " Delta=" << delta
+          << " Analytic=" << analytical[j]
+          << " Numerical=" << numerical
+          << " Pplus=" << pp
+          << " Pminus=" << pm
+          << " DeltaP=" << pp-pm
+          << " AbsError=" << abs_error
+          << " RelError=" << rel_error
+          << std::endl;
+    }
+  }
+
+  } // REV21B temperature loop
+
+  std::cout.precision(old_precision);
+
+  std::cout
+      << "[REV21B_COMPLETE]"
+      << std::endl;
+}
+
 vector<su2double>& CMutationTCLib::ComputeMixtureEnergies(){
 
   SetTDStateRhosTTv(rhos, T, Tve);
@@ -206,6 +511,139 @@ vector<su2double>& CMutationTCLib::GetThermalConductivities(){
   mix->frozenThermalConductivityVector(ThermalConductivities.data());
 
   return ThermalConductivities;
+}
+
+
+/*--- REV23C: reconstruct primitive variables from Ustar ---*/
+
+bool CMutationTCLib::ReconstructMSWState_REV23C(
+    const su2double* U,
+    su2double* V) {
+
+  // Restrict this implementation to neutral mixtures.
+  if (ionization || nEl != 0)
+    return false;
+
+  const unsigned short IT   = nSpecies;
+  const unsigned short ITV  = nSpecies + 1;
+  const unsigned short IV   = nSpecies + 2;
+  const unsigned short IP   = nSpecies + nDim + 2;
+  const unsigned short IRHO = IP + 1;
+  const unsigned short IH   = IP + 2;
+  const unsigned short IA   = IP + 3;
+  const unsigned short ICVT = IP + 4;
+  const unsigned short ICVV = IP + 5;
+
+  const unsigned short IE   = nSpecies + nDim;
+  const unsigned short IEV  = IE + 1;
+
+  vector<su2double> local_rhos(nSpecies, 0.0);
+
+  su2double rho = 0.0;
+
+  for (unsigned short s = 0; s < nSpecies; ++s) {
+
+    if (!std::isfinite(U[s]) || U[s] < 0.0)
+      SU2_MPI::Error(
+          "REV23C: invalid species density",
+          CURRENT_FUNCTION);
+
+    local_rhos[s] = U[s];
+    V[s] = U[s];
+    rho += U[s];
+  }
+
+  if (!(rho > 0.0) || !std::isfinite(rho))
+    SU2_MPI::Error(
+        "REV23C: invalid mixture density",
+        CURRENT_FUNCTION);
+
+  V[IRHO] = rho;
+
+  su2double vel2 = 0.0;
+
+  for (unsigned short d = 0; d < nDim; ++d) {
+
+    V[IV+d] = U[nSpecies+d]/rho;
+
+    vel2 += V[IV+d]*V[IV+d];
+  }
+
+  const su2double rhoEvel = 0.5*rho*vel2;
+
+  const su2double Tv_old = V[ITV];
+
+  // Recover both temperatures from conservative energies.
+
+  const auto& temp = ComputeTemperatures(
+      local_rhos,
+      U[IE],
+      U[IEV],
+      rhoEvel,
+      Tv_old);
+
+  const su2double Th = temp[0];
+  const su2double Tv = temp[1];
+
+  if (!std::isfinite(Th) ||
+      !std::isfinite(Tv) ||
+      Th <= 50.0 || Th >= 8.0E4 ||
+      Tv <= 50.0 || Tv >= 8.0E4)
+
+    SU2_MPI::Error(
+        "REV23C: invalid reconstructed temperatures",
+        CURRENT_FUNCTION);
+
+  V[IT]  = Th;
+  V[ITV] = Tv;
+
+  // Synchronize the Mutation++ thermodynamic state.
+
+  SetTDStateRhosTTv(local_rhos, Th, Tv);
+
+  // Evaluate both thermal capacity contributions.
+
+  mix->getCvsMass(Cv_ks.data());
+
+  su2double rhoCvtr = 0.0;
+  su2double rhoCvve = 0.0;
+
+  for (unsigned short s = 0; s < nSpecies; ++s) {
+
+    rhoCvtr += local_rhos[s]*Cv_ks[s];
+
+    rhoCvve += local_rhos[s]*Cv_ks[nSpecies+s];
+  }
+
+  if (!(rhoCvtr > 0.0) ||
+      !(rhoCvve > 0.0) ||
+      !std::isfinite(rhoCvtr) ||
+      !std::isfinite(rhoCvve))
+
+    SU2_MPI::Error(
+        "REV23C: invalid heat capacities",
+        CURRENT_FUNCTION);
+
+  V[ICVT] = rhoCvtr;
+  V[ICVV] = rhoCvve;
+
+  V[IP] = ComputePressure();
+
+  V[IA] = ComputeSoundSpeed();
+
+  V[IH] = (U[IE] + V[IP])/rho;
+
+  if (!(V[IP] > 0.0) ||
+      !(V[IA] > 0.0) ||
+      !std::isfinite(V[IP]) ||
+      !std::isfinite(V[IA]) ||
+      !std::isfinite(V[IH]))
+
+    SU2_MPI::Error(
+        "REV23C: invalid reconstructed state",
+        CURRENT_FUNCTION);
+
+  return true;
 }
 
 vector<su2double>& CMutationTCLib::ComputeTemperatures(vector<su2double>& val_rhos, su2double rhoE, su2double rhoEve, su2double rhoEvel, su2double Tve_old){

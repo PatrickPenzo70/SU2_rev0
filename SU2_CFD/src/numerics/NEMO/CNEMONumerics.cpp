@@ -1,3 +1,6 @@
+#include "../../../include/numerics/NEMO/CAxisymmetricStress.hpp"
+#include <stdexcept>
+
 /*!
  * \file CNEMONumerics.cpp
  * \brief Implementation of the base for NEMO numerics classes.
@@ -262,6 +265,34 @@ void CNEMONumerics::GetViscousProjFlux(const su2double *val_primvar,
 
   /*--- Compute the viscous stress tensor ---*/
   ComputeStressTensor(nDim,tau,val_gradprimvar+VEL_INDEX, mu);
+
+  /*--- REV28E3B: cylindrical stress correction ---*/
+
+  if (GetPhysicalAxisymmetricViscous_REV28E()) {
+
+    if (nDim != 2 || !Coord_i || !Coord_j) {
+
+      throw std::runtime_error(
+          "REV28E3B invalid axisymmetric coordinates");
+    }
+
+    const su2double radius =
+        0.5*(Coord_i[1] + Coord_j[1]);
+
+    const su2double ur =
+        val_primvar[VEL_INDEX + 1];
+
+    const su2double dur_dr =
+        val_gradprimvar[VEL_INDEX + 1][1];
+
+    const su2double chi =
+        AxisymmetricStress::RadialStrain(
+            radius, ur, dur_dr);
+
+    AxisymmetricStress::CorrectPlanarStress(
+        tau, mu, chi);
+  }
+
 
   /*--- Populate entries in the viscous flux vector ---*/
   for (auto iDim = 0ul; iDim < nDim; iDim++) {

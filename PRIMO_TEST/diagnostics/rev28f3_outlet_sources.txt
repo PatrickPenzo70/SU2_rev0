@@ -1,0 +1,469 @@
+void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container,
+                                 CNumerics *conv_numerics, CNumerics *visc_numerics, CConfig *config, unsigned short val_marker) {
+  SU2_ZONE_SCOPED
+
+  su2double UnitNormal[MAXNDIM] = {0.0};
+  vector<su2double> rhos;
+  rhos.resize(nSpecies,0.0);
+
+  string Marker_Tag = config->GetMarker_All_TagBound(val_marker);
+  const bool dynamic_grid = config->GetGrid_Movement();
+  const bool gravity = config->GetGravityForce();
+  const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
+
+  su2double *U_domain;
+  auto *U_outlet = new su2double[nVar];
+  su2double *V_domain, *V_outlet;
+  auto *Normal   = new su2double[nDim];
+  auto *Ys       = new su2double[nSpecies];
+
+  const unsigned short T_INDEX       = nodes->GetTIndex();
+  const unsigned short TVE_INDEX     = nodes->GetTveIndex();
+  const unsigned short VEL_INDEX     = nodes->GetVelIndex();
+  const unsigned short P_INDEX       = nodes->GetPIndex();
+  const unsigned short RHO_INDEX     = nodes->GetRhoIndex();
+  const unsigned short H_INDEX       = nodes->GetHIndex();
+  const unsigned short A_INDEX       = nodes->GetAIndex();
+  const unsigned short RHOCVTR_INDEX = nodes->GetRhoCvtrIndex();
+  const unsigned short RHOCVVE_INDEX = nodes->GetRhoCvveIndex();
+
+
+  /*--- OUTLET_MASS_FLOW_DIAGNOSTIC ---*/
+  su2double massFlowNumericalOutlet = 0.0;
+  su2double massFlowNodalOutlet = 0.0;
+
+  /*--- REV17F: unweighted 2D outlet mass residual ---*/
+  su2double rev17fOutlet2D = 0.0;
+
+  /*--- OUTLET_ADVANCED_DIAGNOSTIC_REV16B ---*/
+
+  su2double pressureMin = 1.0e30;
+  su2double pressureMax = -1.0e30;
+
+  su2double machNormalMin = 1.0e30;
+  su2double machNormalMax = -1.0e30;
+
+  su2double eosErrorMax = 0.0;
+  su2double eosErrorAreaSum = 0.0;
+  su2double eosAreaSum = 0.0;
+
+  su2double outletAreaSum = 0.0;
+  su2double backflowAreaSum = 0.0;
+
+  su2double backflowMass = 0.0;
+  su2double outflowMass = 0.0;
+
+  su2double localEosError = 0.0;
+  bool localEosChecked = false;
+
+  /*--- Loop over all the vertices on this boundary marker ---*/
+  for (auto iVertex = 0ul; iVertex < geometry->nVertex[val_marker]; iVertex++) {
+    const auto iPoint = geometry->vertex[val_marker][iVertex]->GetNode();
+
+    /*--- Allocate the value at the outlet ---*/
+    V_outlet = GetCharacPrimVar(val_marker, iVertex);
+
+    /*--- Check if the node belongs to the domain (i.e., not a halo node) ---*/
+    if (geometry->nodes->GetDomain(iPoint)) {
+
+      /*--- Normal vector for this vertex (negate for outward convention) ---*/
+      geometry->vertex[val_marker][iVertex]->GetNormal(Normal);
+      for (auto iDim = 0ul; iDim < nDim; iDim++) Normal[iDim] = -Normal[iDim];
+      conv_numerics->SetNormal(Normal);
+
+      const su2double Area = GeometryToolbox::Norm(nDim, Normal);
+
+      for (auto iDim = 0ul; iDim < nDim; iDim++)
+        UnitNormal[iDim] = Normal[iDim]/Area;
+
+      /*--- Current solution at this boundary node ---*/
+      localEosError = 0.0;
+      localEosChecked = false;
+
+      U_domain = nodes->GetSolution(iPoint);
+      V_domain = nodes->GetPrimitive(iPoint);
+
+      /*--- Initialize solution at outlet ---*/
+      for (auto iVar = 0ul; iVar < nVar; iVar++)     U_outlet[iVar] = 0.0;
+      for (auto iVar = 0ul; iVar < nPrimVar; iVar++) V_outlet[iVar] = 0.0;
+
+      /*--- Build the fictitious intlet state based on characteristics ---*/
+
+      /*--- Compute Gamma using domain state ---*/
+      Gamma = nodes->GetGamma(iPoint);
+      Gamma_Minus_One = Gamma - 1.0;
+
+      /*--- Retrieve the specified back pressure for this outlet. ---*/
+      su2double P_Exit;
+      if (gravity) P_Exit = config->GetOutlet_Pressure(Marker_Tag) - geometry->nodes->GetCoord(iPoint, nDim-1)*STANDARD_GRAVITY;
+      else         P_Exit = config->GetOutlet_Pressure(Marker_Tag);
+
+      /*--- Non-dim. the inputs if necessary. ---*/
+      P_Exit = P_Exit/config->GetPressure_Ref();
+
+      /*--- Check whether the flow is supersonic at the exit. The type
+       of boundary update depends on this. ---*/
+      su2double Density = V_domain[RHO_INDEX];
+      su2double Velocity2 = 0.0;
+      su2double Vn = 0.0;
+      su2double Velocity[MAXNDIM] = {0.0};
+      for (auto iDim = 0ul; iDim < nDim; iDim++) {
+        Velocity[iDim] = V_domain[VEL_INDEX+iDim];
+        Velocity2 += Velocity[iDim]*Velocity[iDim];
+        Vn += Velocity[iDim]*UnitNormal[iDim];
+      }
+      su2double Temperature = V_domain[T_INDEX];
+      su2double Tve         = V_domain[TVE_INDEX];
+      su2double Pressure    = V_domain[P_INDEX];
+      su2double SoundSpeed  = V_domain[A_INDEX];
+      su2double Mach_Exit = sqrt(Velocity2)/SoundSpeed;
+
+      const su2double machNormal = Vn / SoundSpeed;
+
+      if (Pressure < pressureMin)
+        pressureMin = Pressure;
+
+      if (Pressure > pressureMax)
+        pressureMax = Pressure;
+
+      if (machNormal < machNormalMin)
+        machNormalMin = machNormal;
+
+      if (machNormal > machNormalMax)
+        machNormalMax = machNormal;
+
+      /*--- Compute Species Concentrations ---*/
+      for (auto iSpecies = 0ul; iSpecies<nSpecies;iSpecies++){
+        Ys[iSpecies] = V_domain[iSpecies]/Density;
+      }
+
+      /*--- Recompute boundary state depending Mach number ---*/
+      if (machNormal >= 1.0) {
+
+        /*--- Supersonic exit flow: there are no incoming characteristics,
+         so no boundary condition is necessary. Set outlet state to current
+         state so that upwinding handles the direction of propagation. ---*/
+        for (auto iVar = 0ul; iVar < nVar; iVar++)     U_outlet[iVar] = U_domain[iVar];
+        for (auto iVar = 0ul; iVar < nPrimVar; iVar++) V_outlet[iVar] = V_domain[iVar];
+
+      } else {
+
+        /*--- Subsonic exit flow: there is one incoming characteristic,
+         therefore one variable can be specified (back pressure) and is used
+         to update the conservative variables. Compute the entropy and the
+         acoustic Riemann variable. These invariants, as well as the
+         tangential velocity components, are extrapolated. The Temperatures
+         (T and Tve) and species concentraition are also assumed to be extrapolated.
+         ---*/
+
+        /*--- REV24A: linear acoustic outlet ---*/
+
+        const su2double Vn_Exit =
+            Vn + (Pressure - P_Exit)
+            / (Density * SoundSpeed);
+
+        /*--- Consistent thermodynamic boundary state ---*/
+
+        FluidModel->SetTDStatePTTv(
+            P_Exit,
+            Ys,
+            Temperature,
+            Tve);
+
+        /*--- Neutral ideal-mixture EOS at fixed T and Ys ---*/
+
+        Density = Density * P_Exit / Pressure;
+
+        Pressure = P_Exit;
+
+        SoundSpeed = FluidModel->ComputeSoundSpeed();
+
+        Velocity2  = 0.0;
+        for (auto iDim = 0ul; iDim < nDim; iDim++) {
+          Velocity[iDim] = Velocity[iDim] + (Vn_Exit-Vn)*UnitNormal[iDim];
+          Velocity2 += Velocity[iDim]*Velocity[iDim];
+        }
+
+        /*--- Primitive variables, using the derived quantities ---*/
+        for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies ++) {
+          V_outlet[iSpecies] = Ys[iSpecies]*Density;
+          rhos[iSpecies] = V_outlet[iSpecies];
+        }
+
+        V_outlet[T_INDEX] = V_domain[T_INDEX];
+        V_outlet[TVE_INDEX] = V_domain[TVE_INDEX];
+
+        for (auto iDim = 0ul; iDim < nDim; iDim++){
+          V_outlet[VEL_INDEX+iDim] = Velocity[iDim];
+        }
+
+        V_outlet[P_INDEX]     = Pressure;
+        V_outlet[RHO_INDEX]   = Density;
+        V_outlet[A_INDEX]     = SoundSpeed;
+
+        /*--- Set mixture state and compute quantities ---*/
+        FluidModel->SetTDStateRhosTTv(rhos, Temperature, Tve);
+
+        /*--- REV24A: EOS-consistent pressure and sound speed ---*/
+
+        V_outlet[A_INDEX] =
+            FluidModel->ComputeSoundSpeed();
+
+
+
+        /*--- Diagnostic: thermodynamic consistency at subsonic outlet ---*/
+          const su2double P_EOS = FluidModel->ComputePressure();
+
+          const su2double RelativePressureError =
+            fabs(P_EOS - P_Exit) / P_Exit;
+
+        localEosError = RelativePressureError;
+        localEosChecked = true;
+
+        if (localEosError > eosErrorMax)
+          eosErrorMax = localEosError;
+
+        if (config->GetInnerIter() < 5 &&
+               iVertex == 0 &&
+               rank == MASTER_NODE) {
+            cout << "[OUTLET_EOS_CHECK] "
+       << "Iter = " << config->GetInnerIter()
+       << " P_exit = " << P_Exit
+       << " P_EOS = " << P_EOS
+       << " RelativeError = " << RelativePressureError
+       << endl;
+       }
+
+        V_outlet[RHOCVTR_INDEX] = FluidModel->ComputerhoCvtr();
+        V_outlet[RHOCVVE_INDEX] = FluidModel->ComputerhoCvve();
+
+        const auto& energies = FluidModel->ComputeMixtureEnergies();
+
+        /*--- Conservative variables, using the derived quantities ---*/
+        for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies ++){
+          U_outlet[iSpecies] = V_outlet[iSpecies];
+        }
+
+        for (auto iDim = 0ul; iDim < nDim; iDim++)
+          U_outlet[nSpecies+iDim] = Velocity[iDim]*Density;
+
+        U_outlet[nVar-2] = (energies[0] + 0.5*Velocity2) * Density;
+        U_outlet[nVar-1] = energies[1] * Density;
+
+      }
+
+      /*--- Setting Last remaining variables ---*/
+      V_outlet[H_INDEX]= (U_outlet[nVar-2]+Pressure)/Density;
+
+      /*--- Set various quantities in the solver class ---*/
+      conv_numerics->SetConservative(U_domain, U_outlet);
+      conv_numerics->SetPrimitive(V_domain,V_outlet);
+
+      if (dynamic_grid)
+        conv_numerics->SetGridVel(geometry->nodes->GetGridVel(iPoint), geometry->nodes->GetGridVel(iPoint));
+
+      /*--- Passing supplementary information to CNumerics ---*/
+      conv_numerics->SetdPdU  (nodes->GetdPdU(iPoint),   node_infty->GetdPdU(0));
+      conv_numerics->SetdTdU  (nodes->GetdTdU(iPoint),   node_infty->GetdTdU(0));
+      conv_numerics->SetdTvedU(nodes->GetdTvedU(iPoint), node_infty->GetdTvedU(0));
+      conv_numerics->SetEve   (nodes->GetEve(iPoint),    node_infty->GetEve(0));
+      conv_numerics->SetCvve  (nodes->GetCvve(iPoint),   node_infty->GetCvve(0));
+      conv_numerics->SetGamma (nodes->GetGamma(iPoint),  node_infty->GetGamma(0));
+      if(config->GetKind_Upwind_Flow() == UPWIND::AUSMPLUSM)
+        conv_numerics->SetSensor (nodes->GetSensor(iPoint), nodes->GetSensor(iPoint));
+
+      /*--- Compute the residual using an upwind scheme ---*/
+      auto residual = conv_numerics->ComputeResidual(config);
+      LinSysRes.AddBlock(iPoint, residual);
+
+      /*--- OUTLET_MASS_FLOW_DIAGNOSTIC: convective flux ---*/
+
+      const su2double radius =
+          geometry->nodes->GetCoord(iPoint, 1);
+
+      su2double axiFactor = 1.0;
+
+      if (config->GetAxisymmetric()) {
+
+        if (radius > EPS) {
+          axiFactor = 2.0 * PI_NUMBER * radius;
+        } else {
+          axiFactor = 0.0;
+
+          for (const auto jPoint :
+               geometry->nodes->GetPoints(iPoint)) {
+
+            if (geometry->nodes->GetVertex(jPoint, val_marker) >= 0) {
+              axiFactor =
+                  PI_NUMBER * geometry->nodes->GetCoord(jPoint, 1);
+              break;
+            }
+          }
+        }
+      }
+
+      const su2double physicalArea = axiFactor * Area;
+
+      outletAreaSum += physicalArea;
+
+      if (Vn < 0.0)
+        backflowAreaSum += physicalArea;
+
+      if (localEosChecked) {
+        eosErrorAreaSum += localEosError * physicalArea;
+        eosAreaSum += physicalArea;
+      }
+
+      su2double massFluxNumerical = 0.0;
+
+      for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+        massFluxNumerical += residual[iSpecies];
+        rev17fOutlet2D += massFluxNumerical;
+
+      massFlowNumericalOutlet +=
+          axiFactor * massFluxNumerical;
+
+      const su2double localMassFlow =
+          axiFactor * massFluxNumerical;
+
+      if (localMassFlow < 0.0)
+        backflowMass -= localMassFlow;
+      else
+        outflowMass += localMassFlow;
+
+      su2double nodalNormalVelocity = 0.0;
+
+      for (auto iDim = 0ul; iDim < nDim; iDim++)
+        nodalNormalVelocity +=
+            nodes->GetVelocity(iPoint, iDim) * Normal[iDim];
+
+      massFlowNodalOutlet +=
+          axiFactor * nodes->GetDensity(iPoint)
+          * nodalNormalVelocity;
+
+
+      /*--- Jacobian contribution for implicit integration ---*/
+      if (implicit)
+        Jacobian.AddBlock2Diag(iPoint, residual.jacobian_i);
+
+      /*--- Viscous contribution ---*/
+//      if (viscous) {
+
+//        /*--- Set the normal vector and the coordinates ---*/
+//        visc_numerics->SetNormal(Normal);
+//        su2double Coord_Reflected[MAXNDIM];
+//        GeometryToolbox::PointPointReflect(nDim, geometry->nodes->GetCoord(Point_Normal),
+//                                                 geometry->nodes->GetCoord(iPoint), Coord_Reflected);
+//        visc_numerics->SetCoord(geometry->nodes->GetCoord(), Coord_Reflected);
+
+//        /*--- Primitive variables, and gradient ---*/
+//        visc_numerics->SetPrimitive(V_domain, V_outlet);
+//        visc_numerics->SetPrimVarGradient(nodes->GetGradient_Primitive(), nodes->GetGradient_Primitive());
+
+//        /*--- Conservative variables, and gradient ---*/
+//        visc_numerics->SetConservative(U_domain, U_outlet);
+
+//        /*--- Pass supplementary information to CNumerics ---*/
+//        visc_numerics->SetdPdU(nodes->GetdPdU(), node_infty->GetdPdU());
+//        visc_numerics->SetdTdU(nodes->GetdTdU(), node_infty->GetdTdU());
+//        visc_numerics->SetdTvedU(nodes->GetdTvedU(), node_infty->GetdTvedU());
+
+//        /*--- Species diffusion coefficients ---*/
+//        visc_numerics->SetDiffusionCoeff(nodes->GetDiffusionCoeff(),
+//                                         node_infty->GetDiffusionCoeff() );
+
+//        /*--- Laminar viscosity ---*/
+//        visc_numerics->SetLaminarViscosity(nodes->GetLaminarViscosity(),
+//                                           node_infty->GetLaminarViscosity() );
+
+//        /*--- Thermal conductivity ---*/
+//        visc_numerics->SetThermalConductivity(nodes->GetThermalConductivity(),
+//                                              node_infty->GetThermalConductivity());
+
+//        /*--- Vib-el. thermal conductivity ---*/
+//        visc_numerics->SetThermalConductivity_ve(nodes->GetThermalConductivity_ve(),
+//                                                 node_infty->GetThermalConductivity_ve() );
+
+//        /*--- Laminar viscosity ---*/
+//        visc_numerics->SetLaminarViscosity(nodes->GetLaminarViscosity(), nodes->GetLaminarViscosity());
+
+//        /*--- Compute and update residual ---*/
+//        visc_numerics->ComputeResidual(Residual, Jacobian_i, Jacobian_j, config);
+//        LinSysRes.SubtractBlock(iPoint, Residual);
+
+//        /*--- Jacobian contribution for implicit integration ---*/
+//        if (implicit)
+//          Jacobian.SubtractBlock2Diag(iPoint, residual.jacobian_i);
+//      }
+    }
+  }
+
+
+  /*--- OUTLET_MASS_FLOW_DIAGNOSTIC: serial test ---*/
+
+  const su2double massFlowScale =
+      config->GetDensity_Ref() *
+      config->GetVelocity_Ref() * 1000.0;
+
+/*--- OUTLET_MASS_FLOW_DIAGNOSTIC ---*/
+    std::cout
+      << "[OUTLET_MASS_FLOW_DIAGNOSTIC]"
+      << " Marker=" << Marker_Tag
+      << " Nodal=" << massFlowNodalOutlet * massFlowScale
+      << " MSW=" << massFlowNumericalOutlet * massFlowScale
+      << " [g/s]" << std::endl;
+
+  /*--- REV17F: unweighted outlet contribution ---*/
+    if (config->GetInnerIter() % 100 == 0 &&
+        SU2_MPI::GetSize() == 1) {
+
+    std::cout
+        << "[REV17F_OUTLET_2D]"
+        << " Iter=" << config->GetInnerIter()
+        << " Sum=" << rev17fOutlet2D
+        << std::endl;
+    }
+  /*--- Print REV16B diagnostics: serial test ---*/
+
+  if (config->GetInnerIter() % 100 == 0 &&
+      rank == MASTER_NODE &&
+      outletAreaSum > 0.0) {
+
+    const su2double eosMean =
+        eosAreaSum > 0.0
+        ? eosErrorAreaSum / eosAreaSum
+        : 0.0;
+
+    const su2double backflowAreaPct =
+        100.0 * backflowAreaSum / outletAreaSum;
+
+    const su2double eosCheckedAreaPct =
+        100.0 * eosAreaSum / outletAreaSum;
+
+    std::cout
+        << "[OUTLET_ADVANCED_REV16B]"
+        << " Iter=" << config->GetInnerIter()
+        << " Marker=" << Marker_Tag
+        << " P_internal_min="
+        << pressureMin * config->GetPressure_Ref()
+        << " P_internal_max="
+        << pressureMax * config->GetPressure_Ref()
+        << " EOS_error_max_pct=" << 100.0 * eosErrorMax
+        << " EOS_error_mean_pct=" << 100.0 * eosMean
+        << " EOS_checked_area_pct=" << eosCheckedAreaPct
+        << " Mach_normal_min=" << machNormalMin
+        << " Mach_normal_max=" << machNormalMax
+        << " Backflow_area_pct=" << backflowAreaPct
+        << " Backflow_mass_gs="
+        << backflowMass * massFlowScale
+        << " Outflow_mass_gs="
+        << outflowMass * massFlowScale
+        << std::endl;
+  }
+
+  /*--- Free locally allocated memory ---*/
+  delete [] U_outlet;
+  delete [] Normal;
+  delete [] Ys;
+
+}

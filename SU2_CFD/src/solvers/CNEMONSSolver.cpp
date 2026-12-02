@@ -1,3 +1,9 @@
+#include <cstdlib>
+#include <cmath>
+#include <algorithm>
+#include <vector>
+#include <stdexcept>
+
 /*!
  * \file CNEMONSSolver.cpp
  * \brief Headers of the CNEMONSSolver class
@@ -183,6 +189,43 @@ void CNEMONSSolver::Viscous_Residual(CGeometry *geometry,
   const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
   CNumerics* numerics = numerics_container[VISC_TERM];
 
+  /*--- REV28E3C: physical viscous diagnostics ---*/
+
+  const bool rev28eEnabled =
+      AxisGeoLoaded &&
+      std::getenv("SU2_REV28E_VISCOUS") != nullptr;
+
+  if (rev28eEnabled &&
+      (implicit ||
+       nDim != 2 ||
+       !config->GetAxisymmetric() ||
+       nSpecies != 3 ||
+       SU2_MPI::GetSize() != 1 ||
+       omp_get_max_threads() != 1 ||
+       nPoint != nPointDomain)) {
+
+    throw std::runtime_error(
+        "REV28E3C requires serial explicit "
+        "axisymmetric neutral three-species flow");
+  }
+
+  std::vector<double> rev28eResidual;
+  std::vector<double> rev28eFaceAbs(nVar, 0.0);
+  std::vector<double> rev28eFaceMax(nVar, 0.0);
+
+  unsigned long rev28eEdges = 0;
+
+  double rev28eMaxSpeciesSum = 0.0;
+  double rev28eMaxSpeciesRelative = 0.0;
+  double rev28eSpeciesAbs = 0.0;
+
+  if (rev28eEnabled)
+    rev28eResidual.assign(nPoint*nVar, 0.0);
+
+  numerics->SetPhysicalAxisymmetricViscous_REV28E(
+      false);
+
+
   for (auto iEdge = 0ul; iEdge < geometry->GetnEdge(); iEdge++) {
 
     /*--- Points, coordinates and normal vector in edge ---*/
@@ -241,7 +284,183 @@ void CNEMONSSolver::Viscous_Residual(CGeometry *geometry,
         Jacobian.UpdateBlocks(iEdge, iPoint, jPoint, residual.jacobian_i, residual.jacobian_j);
       }
     }
+
+
+    /*--- REV28E3C physical viscous flux ---*/
+
+    if (rev28eEnabled) {
+
+      if (err)
+        throw std::runtime_error(
+            "REV28E3C invalid planar flux");
+
+      const auto global_i =
+          geometry->nodes->GetGlobalIndex(iPoint);
+
+      const auto global_j =
+          geometry->nodes->GetGlobalIndex(jPoint);
+
+      const auto A =
+          AxisGeo.GetInternalNormal(
+              global_i, global_j);
+
+      su2double NormalAxi[2] = {
+          A[0], A[1]
+      };
+
+      if (!std::isfinite(A[0]) ||
+          !std::isfinite(A[1]) ||
+          std::hypot(A[0], A[1]) <= 0.0) {
+
+        throw std::runtime_error(
+            "REV28E3C invalid physical normal");
+      }
+
+      numerics->SetNormal(NormalAxi);
+
+      numerics->SetPhysicalAxisymmetricViscous_REV28E(
+          true);
+
+      auto residualAxi =
+          numerics->ComputeResidual(config);
+
+      numerics->SetPhysicalAxisymmetricViscous_REV28E(
+          false);
+
+      numerics->SetNormal(
+          geometry->edges->GetNormal(iEdge));
+
+      if (CNumerics::CheckResidualNaNs(
+              false, nVar, residualAxi)) {
+
+        throw std::runtime_error(
+            "REV28E3C invalid physical viscous flux");
+      }
+
+      double speciesSum = 0.0;
+      double speciesAbs = 0.0;
+
+      for (unsigned short v = 0;
+           v < nVar; ++v) {
+
+        const double flux = residualAxi[v];
+
+        if (!std::isfinite(flux))
+          throw std::runtime_error(
+              "REV28E3C non-finite flux");
+
+        rev28eResidual[iPoint*nVar+v] -= flux;
+        rev28eResidual[jPoint*nVar+v] += flux;
+
+        rev28eFaceAbs[v] += std::abs(flux);
+
+        rev28eFaceMax[v] = std::max(
+            rev28eFaceMax[v], std::abs(flux));
+
+        if (v < nSpecies) {
+          speciesSum += flux;
+          speciesAbs += std::abs(flux);
+        }
+      }
+
+      rev28eMaxSpeciesSum = std::max(
+          rev28eMaxSpeciesSum,
+          std::abs(speciesSum));
+
+      rev28eSpeciesAbs += speciesAbs;
+
+      if (speciesAbs > 1.0e-20) {
+
+        rev28eMaxSpeciesRelative = std::max(
+            rev28eMaxSpeciesRelative,
+            std::abs(speciesSum)/speciesAbs);
+      }
+
+      ++rev28eEdges;
+    }
+
   } //iEdge
+
+
+  if (rev28eEnabled) {
+
+    std::cout
+        << "[REV28E3C_VISCOUS]"
+        << " RK=" << iRKStep
+        << " Edges=" << rev28eEdges
+        << " Nodes=" << nPoint
+        << " Equations=" << nVar
+        << std::endl;
+
+    bool passed =
+        rev28eEdges == geometry->GetnEdge();
+
+    for (unsigned short v = 0;
+         v < nVar; ++v) {
+
+      long double globalSum = 0.0L;
+      long double nodalL1 = 0.0L;
+
+      double maxNode = 0.0;
+
+      for (unsigned long i = 0;
+           i < nPoint; ++i) {
+
+        const double value =
+            rev28eResidual[i*nVar+v];
+
+        globalSum += value;
+        nodalL1 += std::abs(value);
+
+        maxNode = std::max(
+            maxNode, std::abs(value));
+      }
+
+      const double relative =
+          rev28eFaceAbs[v] > 0.0
+          ? std::abs(
+                static_cast<double>(globalSum))
+            / rev28eFaceAbs[v]
+          : 0.0;
+
+      std::cout
+          << "[REV28E3C_EQUATION]"
+          << " Var=" << v
+          << " GlobalSum=" << globalSum
+          << " NodalL1=" << nodalL1
+          << " FaceL1=" << rev28eFaceAbs[v]
+          << " MaxFace=" << rev28eFaceMax[v]
+          << " MaxNode=" << maxNode
+          << " RelativeClosure=" << relative
+          << std::endl;
+
+      if (!std::isfinite(relative) ||
+          relative > 1.0e-12)
+        passed = false;
+    }
+
+    std::cout
+        << "[REV28E3C_SPECIES]"
+        << " MaxAbsoluteSum_kg_s="
+        << rev28eMaxSpeciesSum
+        << " MaxRelativeSum="
+        << rev28eMaxSpeciesRelative
+        << " SpeciesFaceL1_kg_s="
+        << rev28eSpeciesAbs
+        << std::endl;
+
+    if (rev28eMaxSpeciesRelative > 1.0e-10)
+      passed = false;
+
+    if (!passed)
+      throw std::runtime_error(
+          "REV28E3C conservation test FAILED");
+
+    std::cout
+        << "[REV28E3C] VISCOUS ASSEMBLY PASSED"
+        << std::endl;
+  }
+
 }
 
 void CNEMONSSolver::BC_HeatFluxNonCatalytic_Wall(CGeometry *geometry,
@@ -553,6 +772,40 @@ void CNEMONSSolver::BC_IsothermalNonCatalytic_Wall(CGeometry *geometry,
   /*--- Retrieve the specified wall temperature ---*/
   const su2double Twall = config->GetIsothermal_Temperature(Marker_Tag);
 
+  /*--- REV28F4_WALL: physical heat-flux diagnostic ---*/
+
+  const bool rev28f4Enabled =
+      AxisGeoLoaded &&
+      std::getenv("SU2_REV28F_WALL") != nullptr;
+
+  double rev28f4Area = 0.0;
+  double rev28f4Qtr = 0.0;
+  double rev28f4Qve = 0.0;
+  double rev28f4Qpenalty = 0.0;
+  double rev28f4Qtotal = 0.0;
+  double rev28f4QveTotal = 0.0;
+  double rev28f4Qoriginal = 0.0;
+  double rev28f4Qabs = 0.0;
+  double rev28f4MinCosine = 1.0;
+  double rev28f4MaxError = 0.0;
+  double rev28f4MaxT = 0.0;
+  double rev28f4MaxTve = 0.0;
+
+  unsigned long rev28f4Vertices = 0;
+  unsigned long rev28f4Corners = 0;
+
+  if (rev28f4Enabled &&
+      (nDim != 2 ||
+       SU2_MPI::GetSize() != 1 ||
+       implicit ||
+       ionization ||
+       config->GetCatalytic_Wall(val_marker))) {
+
+    SU2_MPI::Error(
+        "REV28F4 requires serial explicit neutral noncatalytic flow.",
+        CURRENT_FUNCTION);
+  }
+
   su2double **Jacobian_i = nullptr;
   if (implicit) {
     Jacobian_i = new su2double* [nVar];
@@ -610,6 +863,131 @@ void CNEMONSSolver::BC_IsothermalNonCatalytic_Wall(CGeometry *geometry,
                                  (ktr*(Twall-Ti) + kve*(Twall-Tvei))*C)*Area/dist_ij;
     Res_Visc[nSpecies+nDim+1] = (kve*(Tvei-Tvej) + kve*(Twall-Tvei) *C)*Area/dist_ij;
 
+    /*--- REV28F4_WALL: physical wall energy flux ---*/
+
+    if (rev28f4Enabled) {
+
+      const auto globalID =
+          geometry->nodes->GetGlobalIndex(iPoint);
+
+      const auto A =
+          AxisGeo.GetBoundaryNormal(
+              Marker_Tag, globalID);
+
+      const double areaAxi =
+          std::hypot(A[0], A[1]);
+
+      if (!(std::isfinite(areaAxi) &&
+            Area > 0.0 &&
+            dist_ij > 0.0)) {
+
+        SU2_MPI::Error(
+            "REV28F4 invalid wall geometry.",
+            CURRENT_FUNCTION);
+      }
+
+      if (areaAxi > 0.0) {
+
+        const double cosine =
+            std::abs(
+                A[0]*Normal[0] +
+                A[1]*Normal[1])
+            / (areaAxi*Area);
+
+        rev28f4MinCosine =
+            std::min(rev28f4MinCosine, cosine);
+
+        if (cosine < 1.0-1.0e-10)
+          ++rev28f4Corners;
+      }
+
+      const double factor =
+          areaAxi / dist_ij;
+
+      /*--- Positive heat flux leaves the plasma ---*/
+
+      const double Qtr =
+          ktr*(Tj-Ti)*factor;
+
+      const double Qve =
+          kve*(Tvej-Tvei)*factor;
+
+      const double Qpenalty =
+          C*(ktr*(Ti-Twall) +
+             kve*(Tvei-Twall))*factor;
+
+      const double Qtotal =
+          Qtr + Qve + Qpenalty;
+
+      const double QveTotal =
+          Qve + C*kve*(Tvei-Twall)*factor;
+
+      /*--- Independent reconstruction from SU2 residual ---*/
+
+      const double Qscaled =
+          -Res_Visc[nSpecies+nDim]
+          *areaAxi/Area;
+
+      const double QveScaled =
+          -Res_Visc[nSpecies+nDim+1]
+          *areaAxi/Area;
+
+      if (!(std::isfinite(Qtr) &&
+            std::isfinite(Qve) &&
+            std::isfinite(Qpenalty) &&
+            std::isfinite(Qtotal) &&
+            std::isfinite(QveTotal) &&
+            std::isfinite(Qscaled) &&
+            std::isfinite(QveScaled))) {
+
+        SU2_MPI::Error(
+            "REV28F4 nonfinite heat flux.",
+            CURRENT_FUNCTION);
+      }
+
+      const double errorE =
+          std::abs(Qtotal-Qscaled) /
+          std::max(
+              1.0e-12,
+              std::abs(Qtr)+
+              std::abs(Qve)+
+              std::abs(Qpenalty));
+
+      const double errorEve =
+          std::abs(QveTotal-QveScaled) /
+          std::max(
+              1.0e-12,
+              std::abs(Qve)+
+              std::abs(C*kve*(Tvei-Twall)*factor));
+
+      rev28f4MaxError =
+          std::max(
+              rev28f4MaxError,
+              std::max(errorE,errorEve));
+
+      const double nodalWeight =
+          2.0*PI_NUMBER*Coord_i[1];
+
+      rev28f4Qoriginal +=
+          -Res_Visc[nSpecies+nDim]*nodalWeight;
+
+      rev28f4Area += areaAxi;
+      rev28f4Qtr += Qtr;
+      rev28f4Qve += Qve;
+      rev28f4Qpenalty += Qpenalty;
+      rev28f4Qtotal += Qtotal;
+      rev28f4QveTotal += QveTotal;
+      rev28f4Qabs += std::abs(Qtotal);
+
+      rev28f4MaxT =
+          std::max(rev28f4MaxT,double(Ti));
+
+      rev28f4MaxTve =
+          std::max(rev28f4MaxTve,double(Tvei));
+
+      ++rev28f4Vertices;
+    }
+
     /*--- Calculate Jacobian for implicit time stepping ---*/
     if (implicit) {
 
@@ -645,6 +1023,70 @@ void CNEMONSSolver::BC_IsothermalNonCatalytic_Wall(CGeometry *geometry,
     }
   }
   END_SU2_OMP_FOR
+
+  if (rev28f4Enabled) {
+
+    const double closure =
+        std::abs(
+            rev28f4Qtotal -
+            (rev28f4Qtr +
+             rev28f4Qve +
+             rev28f4Qpenalty));
+
+    const double relativeClosure =
+        closure /
+        std::max(1.0e-12,rev28f4Qabs);
+
+    std::cout
+        << "[REV28F4_WALL]"
+        << " Iter=" << config->GetInnerIter()
+        << " Marker=" << Marker_Tag
+        << " Vertices=" << rev28f4Vertices
+        << " AreaVectorNorm_m2=" << rev28f4Area
+        << " Twall_K=" << Twall
+        << " MaxTh_K=" << rev28f4MaxT
+        << " MaxTve_K=" << rev28f4MaxTve
+        << std::endl;
+
+    std::cout
+        << "[REV28F4_HEAT]"
+        << " Marker=" << Marker_Tag
+        << " Qtr_W=" << rev28f4Qtr
+        << " Qve_W=" << rev28f4Qve
+        << " Qconduction_W="
+        << rev28f4Qtr+rev28f4Qve
+        << " Qpenalty_W=" << rev28f4Qpenalty
+        << " Qtotal_W=" << rev28f4Qtotal
+        << " QveTotal_W=" << rev28f4QveTotal
+        << " Qoriginal_W=" << rev28f4Qoriginal
+        << " Difference_W="
+        << rev28f4Qtotal-rev28f4Qoriginal
+        << std::endl;
+
+    std::cout
+        << "[REV28F4_CHECK]"
+        << " Marker=" << Marker_Tag
+        << " NonParallelNormals=" << rev28f4Corners
+        << " MinNormalCosine=" << rev28f4MinCosine
+        << " MaxRelativeError=" << rev28f4MaxError
+        << " RelativeClosure=" << relativeClosure
+        << std::endl;
+
+    if (!(rev28f4Vertices > 0 &&
+          rev28f4Area > 0.0 &&
+          rev28f4MaxError < 1.0e-10 &&
+          relativeClosure < 1.0e-10)) {
+
+      SU2_MPI::Error(
+          "REV28F4 wall validation failed.",
+          CURRENT_FUNCTION);
+    }
+
+    std::cout
+        << "[REV28F4] PHYSICAL WALL PASSED"
+        << " Marker=" << Marker_Tag
+        << std::endl;
+  }
 
   if (Jacobian_i)
     for (auto iVar = 0ul; iVar < nVar; iVar++)

@@ -30,6 +30,7 @@
 #include "../variables/CNEMOEulerVariable.hpp"
 #include "../fluid/CNEMOGas.hpp"
 #include "CFVMFlowSolverBase.hpp"
+#include "CAxisymmetricGeometry.hpp"
 
 /*!
  * \class CNEMOEulerSolver
@@ -40,6 +41,17 @@
  */
 class CNEMOEulerSolver : public CFVMFlowSolverBase<CNEMOEulerVariable, ENUM_REGIME::COMPRESSIBLE> {
 protected:
+
+  /*--- REV28C conservative geometry ---*/
+
+  CAxisymmetricGeometry AxisGeo;
+
+  bool AxisGeoLoaded = false;
+
+  void LoadAxisGeometry_REV28C(
+      CGeometry* geometry,
+      CConfig* config);
+
 
   su2double
   Prandtl_Lam = 0.0,              /*!< \brief Laminar Prandtl number. */

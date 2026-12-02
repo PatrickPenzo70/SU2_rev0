@@ -84,6 +84,22 @@ public:
    */
   vector<su2double>& ComputeMixtureEnergies() final;
 
+  /*--- REV23C: consistent MSW intermediate state ---*/
+  bool ReconstructMSWState_REV23C(
+      const su2double* U,
+      su2double* V);
+
+  /*--- REV20C: Mutation++ neutral pressure derivatives ---*/
+  void ComputedPdU_MPP_Neutral(
+      const su2double* V,
+      su2double* val_dPdU);
+
+  /*--- REV21A: independent finite-difference test ---*/
+  void ValidatePressureDerivatives_REV21A(
+      const CConfig* config);
+
+
+
   /*!
    * \brief Compute vector of species V-E energy.
    */

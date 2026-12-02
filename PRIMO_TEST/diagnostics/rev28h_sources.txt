@@ -1,0 +1,1384 @@
+========== TIME STEP IMPLEMENTATION ==========
+376:  FORCEINLINE void SetTime_Step_impl(const SoundSpeedFunc& soundSpeed,
+377-                                     const LambdaViscFunc& lambdaVisc,
+378-                                     CGeometry *geometry,
+379-                                     CSolver **solver_container,
+380-                                     CConfig *config,
+381-                                     unsigned short iMesh,
+382-                                     unsigned long Iteration) {
+383-
+384-    const bool viscous       = config->GetViscous();
+385-    const bool implicit      = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
+386-    const bool time_stepping = (config->GetTime_Marching() == TIME_MARCHING::TIME_STEPPING);
+387-    const bool dual_time     = (config->GetTime_Marching() == TIME_MARCHING::DT_STEPPING_1ST) ||
+388-                               (config->GetTime_Marching() == TIME_MARCHING::DT_STEPPING_2ND);
+389-    const su2double K_v = 0.25;
+390-
+391-    /*--- Init thread-shared variables to compute min/max values.
+392-     *    Critical sections are used for this instead of reduction
+393-     *    clauses for compatibility with OpenMP 2.0 (Windows...). ---*/
+394-
+395-    ompMasterAssignBarrier(Min_Delta_Time,1e30, Max_Delta_Time,0.0, Global_Delta_UnstTimeND,1e30);
+396-
+397-    /*--- Loop domain points. ---*/
+398-
+399-    SU2_OMP_FOR_DYN(omp_chunk_size)
+400-    for (auto iPoint = 0ul; iPoint < nPointDomain; ++iPoint) {
+401-
+402-      /*--- Set maximum eigenvalues to zero. ---*/
+403-
+404-      nodes->SetMax_Lambda_Inv(iPoint,0.0);
+405-
+406-      if (viscous)
+407-        nodes->SetMax_Lambda_Visc(iPoint,0.0);
+408-
+409-      /*--- Loop over the neighbors of point i. ---*/
+410-
+411-      for (unsigned short iNeigh = 0; iNeigh < geometry->nodes->GetnPoint(iPoint); ++iNeigh)
+412-      {
+413-        auto jPoint = geometry->nodes->GetPoint(iPoint,iNeigh);
+414-
+415-        auto iEdge = geometry->nodes->GetEdge(iPoint,iNeigh);
+416-        auto Normal = geometry->edges->GetNormal(iEdge);
+417-        auto Area2 = GeometryToolbox::SquaredNorm(nDim, Normal);
+418-
+419-        /*--- Mean Values ---*/
+420-
+421-        su2double Mean_ProjVel = 0.5 * (nodes->GetProjVel(iPoint,Normal) + nodes->GetProjVel(jPoint,Normal));
+422-        su2double Mean_SoundSpeed = soundSpeed(*nodes, iPoint, jPoint) * sqrt(Area2);
+423-
+424-        /*--- Adjustment for grid movement ---*/
+425-
+426-        if (dynamic_grid) {
+427-          const su2double *GridVel_i = geometry->nodes->GetGridVel(iPoint);
+428-          const su2double *GridVel_j = geometry->nodes->GetGridVel(jPoint);
+429-
+430-          for (unsigned short iDim = 0; iDim < nDim; iDim++)
+431-            Mean_ProjVel -= 0.5 * (GridVel_i[iDim] + GridVel_j[iDim]) * Normal[iDim];
+432-        }
+433-
+434-        /*--- Inviscid contribution ---*/
+435-
+436-        su2double Lambda = fabs(Mean_ProjVel) + Mean_SoundSpeed;
+437-        nodes->AddMax_Lambda_Inv(iPoint,Lambda);
+438-
+439-        /*--- Viscous contribution ---*/
+440-
+441-        if (!viscous) continue;
+442-
+443-        Lambda = lambdaVisc(*nodes, iPoint, jPoint) * Area2;
+444-        nodes->AddMax_Lambda_Visc(iPoint, Lambda);
+445-      }
+446-
+447-    }
+448-    END_SU2_OMP_FOR
+449-
+450-    /*--- Loop boundary edges ---*/
+451-
+452-    for (unsigned short iMarker = 0; iMarker < geometry->GetnMarker(); iMarker++) {
+453-      if ((config->GetMarker_All_KindBC(iMarker) != INTERNAL_BOUNDARY) &&
+454-          (config->GetMarker_All_KindBC(iMarker) != SYMMETRY_PLANE) &&
+455-          (config->GetMarker_All_KindBC(iMarker) != EULER_WALL) &&
+456-          (config->GetMarker_All_KindBC(iMarker) != NEARFIELD_BOUNDARY) &&
+457-          (config->GetMarker_All_KindBC(iMarker) != PERIODIC_BOUNDARY)) {
+458-
+459-        SU2_OMP_FOR_STAT(OMP_MIN_SIZE)
+460-        for (auto iVertex = 0ul; iVertex < geometry->GetnVertex(iMarker); iVertex++) {
+461-
+462-          /*--- Point identification, Normal vector and area ---*/
+463-
+464-          auto iPoint = geometry->vertex[iMarker][iVertex]->GetNode();
+465-
+466-          if (!geometry->nodes->GetDomain(iPoint)) continue;
+467-
+468-          auto Normal = geometry->vertex[iMarker][iVertex]->GetNormal();
+469-          auto Area2 = GeometryToolbox::SquaredNorm(nDim, Normal);
+470-
+471-          /*--- Mean Values ---*/
+472-
+473-          su2double ProjVel = nodes->GetProjVel(iPoint,Normal);
+474-          su2double SoundSpeed = soundSpeed(*nodes, iPoint) * sqrt(Area2);
+475-
+476-          /*--- Adjustment for grid movement ---*/
+477-
+478-          if (dynamic_grid) {
+479-            ProjVel -= GeometryToolbox::DotProduct(nDim, Normal, geometry->nodes->GetGridVel(iPoint));
+480-          }
+481-
+482-          /*--- Inviscid contribution ---*/
+483-
+484-          su2double Lambda = fabs(ProjVel) + SoundSpeed;
+485-          nodes->AddMax_Lambda_Inv(iPoint, Lambda);
+486-
+487-          /*--- Viscous contribution ---*/
+488-
+489-          if (!viscous) continue;
+490-
+491-          Lambda = lambdaVisc(*nodes,iPoint) * Area2;
+492-          nodes->AddMax_Lambda_Visc(iPoint, Lambda);
+493-        }
+494-        END_SU2_OMP_FOR
+495-      }
+496-    }
+497-
+498-    /*--- Each element uses their own speed, steady state simulation. ---*/
+499-    {
+500-      /*--- Thread-local variables for min/max reduction. ---*/
+501-      su2double minDt = 1e30, maxDt = 0.0;
+502-
+503-      SU2_OMP_FOR_(schedule(static,omp_chunk_size) SU2_NOWAIT)
+504-      for (auto iPoint = 0ul; iPoint < nPointDomain; iPoint++) {
+505-
+506-        su2double Vol = geometry->nodes->GetVolume(iPoint);
+507-
+508-        if (Vol != 0.0) {
+509-          su2double Local_Delta_Time = nodes->GetLocalCFL(iPoint)*Vol / nodes->GetMax_Lambda_Inv(iPoint);
+510-
+511-          if(viscous) {
+512-            su2double dt_visc = nodes->GetLocalCFL(iPoint)*K_v*Vol*Vol / nodes->GetMax_Lambda_Visc(iPoint);
+513-            Local_Delta_Time = min(Local_Delta_Time, dt_visc);
+514-          }
+515-
+516-          minDt = min(minDt, Local_Delta_Time);
+517-          maxDt = max(maxDt, Local_Delta_Time);
+518-
+519-          nodes->SetDelta_Time(iPoint, min(Local_Delta_Time, config->GetMax_DeltaTime()));
+520-        }
+521-        else {
+522-          nodes->SetDelta_Time(iPoint,0.0);
+523-        }
+524-      }
+525-      END_SU2_OMP_FOR
+526-
+527-      /*--- Min/max over threads. ---*/
+528-      atomicMin(minDt, Min_Delta_Time);
+529-      atomicMax(maxDt, Max_Delta_Time);
+530-    }
+531-
+532-    /*--- Compute the min/max dt (in parallel, now over mpi ranks). ---*/
+533-
+534-    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+535-      if (config->GetComm_Level() == COMM_FULL) {
+536-        su2double rbuf_time;
+537-        SU2_MPI::Allreduce(&Min_Delta_Time, &rbuf_time, 1, MPI_DOUBLE, MPI_MIN, SU2_MPI::GetComm());
+538-        Min_Delta_Time = rbuf_time;
+539-
+540-        SU2_MPI::Allreduce(&Max_Delta_Time, &rbuf_time, 1, MPI_DOUBLE, MPI_MAX, SU2_MPI::GetComm());
+541-        Max_Delta_Time = rbuf_time;
+542-      }
+543-      Global_Delta_Time = Min_Delta_Time;
+544-    } END_SU2_OMP_SAFE_GLOBAL_ACCESS
+545-
+546-    /*--- For exact time solution use the minimum delta time of the whole mesh. ---*/
+547-    if (time_stepping) {
+548-
+549-      /*--- If the unsteady CFL is set to zero, it uses the defined unsteady time step,
+550-       *    otherwise it computes the time step based on the unsteady CFL. ---*/
+551-
+552-      BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS
+553-      {
+554-        if (config->GetUnst_CFL() == 0.0) {
+555-          Global_Delta_Time = config->GetDelta_UnstTime();
+556-        }
+557-        else {
+558-          Global_Delta_Time = Min_Delta_Time;
+559-        }
+560-        Max_Delta_Time = Global_Delta_Time;
+561-
+562-        config->SetDelta_UnstTimeND(Global_Delta_Time);
+563-      }
+564-      END_SU2_OMP_SAFE_GLOBAL_ACCESS
+565-
+566-      /*--- Sets the regular CFL equal to the unsteady CFL. ---*/
+567-
+568-      SU2_OMP_FOR_STAT(omp_chunk_size)
+569-      for (auto iPoint = 0ul; iPoint < nPointDomain; iPoint++) {
+570-        nodes->SetLocalCFL(iPoint, config->GetUnst_CFL());
+571-        nodes->SetDelta_Time(iPoint, Global_Delta_Time);
+572-      }
+573-      END_SU2_OMP_FOR
+574-
+575-    }
+576-
+577-    /*--- Recompute the unsteady time step for the dual time strategy if the unsteady CFL is different from 0.
+578-     * This is only done once because in dual time the time step cannot be variable. ---*/
+579-
+580-    if (dual_time && (Iteration == config->GetRestart_Iter()) && (config->GetUnst_CFL() != 0.0) && (iMesh == MESH_0)) {
+581-
+582-      /*--- Thread-local variable for reduction. ---*/
+583-      su2double glbDtND = 1e30;
+584-
+585-      SU2_OMP_FOR_(schedule(static,omp_chunk_size) SU2_NOWAIT)
+586-      for (auto iPoint = 0ul; iPoint < nPointDomain; iPoint++) {
+587-        glbDtND = min(glbDtND, config->GetUnst_CFL()*Global_Delta_Time / nodes->GetLocalCFL(iPoint));
+588-      }
+589-      END_SU2_OMP_FOR
+590-      atomicMin(glbDtND, Global_Delta_UnstTimeND);
+591-
+592-      BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS
+593-      {
+594-        SU2_MPI::Allreduce(&Global_Delta_UnstTimeND, &glbDtND, 1, MPI_DOUBLE, MPI_MIN, SU2_MPI::GetComm());
+595-        Global_Delta_UnstTimeND = glbDtND;
+596-
+597-        config->SetDelta_UnstTimeND(Global_Delta_UnstTimeND);
+598-      }
+599-      END_SU2_OMP_SAFE_GLOBAL_ACCESS
+600-    }
+601-
+602-    /*--- The pseudo local time (explicit integration) cannot be greater than the physical time ---*/
+603-
+604-    if (dual_time && !implicit) {
+605-      SU2_OMP_FOR_STAT(omp_chunk_size)
+606-      for (auto iPoint = 0ul; iPoint < nPointDomain; iPoint++) {
+607-        su2double dt = min((2.0/3.0)*config->GetDelta_UnstTimeND(), nodes->GetDelta_Time(iPoint));
+608-        nodes->SetDelta_Time(iPoint, dt);
+609-      }
+610-      END_SU2_OMP_FOR
+611-    }
+612-  }
+613-
+614-  /*!
+615-   * \brief Compute the max eigenvalue, gemeric implementation.
+616-   * \param[in] geometry - Geometrical definition of the problem.
+617-   * \param[in] config - Definition of the particular problem.
+618-   * \tparam SoundSpeedFunc - Function object to compute speed of sound.
+619-   * \note Functor needs to implement (nodes,iPoint,jPoint) for edges, and (nodes,iPoint) for vertices.
+620-   */
+621-  template<class SoundSpeedFunc>
+========== MAXIMUM EIGENVALUE ==========
+622:  FORCEINLINE void SetMax_Eigenvalue_impl(const SoundSpeedFunc& soundSpeed, CGeometry *geometry, const CConfig *config) {
+623-
+624-    /*--- Loop domain points. ---*/
+625-
+626-    SU2_OMP_FOR_DYN(omp_chunk_size)
+627-    for (unsigned long iPoint = 0; iPoint < nPointDomain; ++iPoint) {
+628-
+629-      /*--- Set eigenvalues to zero. ---*/
+630-      nodes->SetLambda(iPoint,0.0);
+631-
+632-      /*--- Loop over the neighbors of point i. ---*/
+633-      for (unsigned short iNeigh = 0; iNeigh < geometry->nodes->GetnPoint(iPoint); ++iNeigh)
+634-      {
+635-        auto jPoint = geometry->nodes->GetPoint(iPoint, iNeigh);
+636-
+637-        auto iEdge = geometry->nodes->GetEdge(iPoint, iNeigh);
+638-        auto Normal = geometry->edges->GetNormal(iEdge);
+639-        su2double Area = GeometryToolbox::Norm(nDim, Normal);
+640-
+641-        /*--- Mean Values ---*/
+642-
+643-        su2double Mean_ProjVel = 0.5 * (nodes->GetProjVel(iPoint,Normal) + nodes->GetProjVel(jPoint,Normal));
+644-        su2double Mean_SoundSpeed = soundSpeed(*nodes, iPoint, jPoint) * Area;
+645-
+646-        /*--- Adjustment for grid movement ---*/
+647-
+648-        if (dynamic_grid) {
+649-          const su2double *GridVel_i = geometry->nodes->GetGridVel(iPoint);
+650-          const su2double *GridVel_j = geometry->nodes->GetGridVel(jPoint);
+651-
+652-          for (unsigned short iDim = 0; iDim < nDim; iDim++)
+653-            Mean_ProjVel -= 0.5 * (GridVel_i[iDim] + GridVel_j[iDim]) * Normal[iDim];
+654-        }
+655-
+656-        /*--- Inviscid contribution ---*/
+657-
+658-        nodes->AddLambda(iPoint, fabs(Mean_ProjVel) + Mean_SoundSpeed);
+659-      }
+660-    }
+661-    END_SU2_OMP_FOR
+662-
+663-    /*--- Loop boundary edges ---*/
+664-
+665-    for (unsigned short iMarker = 0; iMarker < geometry->GetnMarker(); iMarker++) {
+666-      if ((config->GetMarker_All_KindBC(iMarker) != INTERNAL_BOUNDARY) &&
+667-          (config->GetMarker_All_KindBC(iMarker) != SYMMETRY_PLANE) &&
+668-          (config->GetMarker_All_KindBC(iMarker) != EULER_WALL) &&
+669-          (config->GetMarker_All_KindBC(iMarker) != NEARFIELD_BOUNDARY) &&
+670-          (config->GetMarker_All_KindBC(iMarker) != PERIODIC_BOUNDARY)) {
+671-
+672-        SU2_OMP_FOR_STAT(OMP_MIN_SIZE)
+673-        for (unsigned long iVertex = 0; iVertex < geometry->GetnVertex(iMarker); iVertex++) {
+674-
+675-          /*--- Point identification, Normal vector and area ---*/
+676-
+677-          auto iPoint = geometry->vertex[iMarker][iVertex]->GetNode();
+678-
+679-          if (!geometry->nodes->GetDomain(iPoint)) continue;
+680-
+681-          auto Normal = geometry->vertex[iMarker][iVertex]->GetNormal();
+682-          su2double Area = GeometryToolbox::Norm(nDim, Normal);
+683-
+684-          /*--- Mean Values ---*/
+685-
+686-          su2double Mean_ProjVel = nodes->GetProjVel(iPoint,Normal);
+687-          su2double Mean_SoundSpeed = soundSpeed(*nodes, iPoint) * Area;
+688-
+689-          /*--- Adjustment for grid movement ---*/
+690-
+691-          if (dynamic_grid) {
+692-            Mean_ProjVel -= GeometryToolbox::DotProduct(nDim, Normal, geometry->nodes->GetGridVel(iPoint));
+693-          }
+694-
+695-          /*--- Inviscid contribution ---*/
+696-
+697-          nodes->AddLambda(iPoint, fabs(Mean_ProjVel) + Mean_SoundSpeed);
+698-        }
+699-        END_SU2_OMP_FOR
+700-      }
+701-    }
+702-
+703-    /*--- Correct the eigenvalue values across any periodic boundaries. ---*/
+704-
+705-    for (unsigned short iPeriodic = 1; iPeriodic <= config->GetnMarker_Periodic()/2; iPeriodic++) {
+706-      InitiatePeriodicComms(geometry, config, iPeriodic, PERIODIC_MAX_EIG);
+707-      CompletePeriodicComms(geometry, config, iPeriodic, PERIODIC_MAX_EIG);
+708-    }
+709-
+710-    /*--- MPI parallelization ---*/
+711-
+712-    InitiateComms(geometry, config, MPI_QUANTITIES::MAX_EIGENVALUE);
+713-    CompleteComms(geometry, config, MPI_QUANTITIES::MAX_EIGENVALUE);
+714-  }
+715-
+716-  /*!
+717-   * \brief Compute the dissipation sensor for centered schemes.
+718-   * \param[in] geometry - Geometrical definition of the problem.
+719-   * \param[in] config - Definition of the particular problem.
+720-   * \tparam SensVarFunc - Function object implementing (nodes, iPoint) to return the sensor variable, e.g. pressure.
+721-   */
+722-  template<class SensVarFunc>
+723-  FORCEINLINE void SetCentered_Dissipation_Sensor_impl(const SensVarFunc& sensVar,
+724-                                                       CGeometry *geometry, const CConfig *config) {
+725-    const bool msw = config->GetKind_Upwind_Flow() == UPWIND::MSW;
+726-
+727-    /*--- We can access memory more efficiently if there are no periodic boundaries. ---*/
+728-
+729-    const bool isPeriodic = (config->GetnMarker_Periodic() > 0);
+730-
+731-    /*--- Loop domain points. ---*/
+732-
+733-    SU2_OMP_FOR_DYN(omp_chunk_size)
+734-    for (unsigned long iPoint = 0; iPoint < nPointDomain; ++iPoint) {
+735-
+736-      const bool boundary_i = geometry->nodes->GetPhysicalBoundary(iPoint);
+737-      const su2double sensVar_i = sensVar(*nodes, iPoint);
+738-
+739-      /*--- Initialize. ---*/
+740-      iPoint_UndLapl[iPoint] = 0;
+741-      jPoint_UndLapl[iPoint] = msw ? 1 : 0;
+742-
+743-      /*--- Loop over the neighbors of point i. ---*/
+744-      for (auto jPoint : geometry->nodes->GetPoints(iPoint))
+745-      {
+746-        bool boundary_j = geometry->nodes->GetPhysicalBoundary(jPoint);
+747-
+748-        /*--- If iPoint is boundary it only takes contributions from other boundary points. ---*/
+749-        if (boundary_i && !boundary_j) continue;
+750-
+751-        su2double sensVar_j = sensVar(*nodes, jPoint);
+752-
+753-        if (msw) {
+754-          /*--- More conservative formulation (triggered by large gradient instead of large laplacian).
+755-           * From "Development of an Unstructured Navier-Stokes Solver For Hypersonic Nonequilibrium
+756-           * Aerothermodynamics". ---*/
+757-          iPoint_UndLapl[iPoint] = fmax(iPoint_UndLapl[iPoint], fabs(sensVar_j - sensVar_i) / fmin(sensVar_j, sensVar_i));
+758-        } else {
+759-          /*--- Jameson dissipation sensor, add variable difference and variable sum. ---*/
+760-          iPoint_UndLapl[iPoint] += sensVar_j - sensVar_i;
+761-          jPoint_UndLapl[iPoint] += sensVar_j + sensVar_i;
+762-        }
+763-      }
+764-
+765-      if (!isPeriodic) {
+766-        /*--- Every neighbor is accounted for, sensor can be computed. ---*/
+767-        nodes->SetSensor(iPoint, fabs(iPoint_UndLapl[iPoint]) / jPoint_UndLapl[iPoint]);
+768-      }
+769-    }
+770-    END_SU2_OMP_FOR
+771-
+772-    if (isPeriodic) {
+773-      /*--- Correct the sensor values across any periodic boundaries. ---*/
+774-
+775-      for (unsigned short iPeriodic = 1; iPeriodic <= config->GetnMarker_Periodic()/2; iPeriodic++) {
+776-        InitiatePeriodicComms(geometry, config, iPeriodic, PERIODIC_SENSOR);
+777-        CompletePeriodicComms(geometry, config, iPeriodic, PERIODIC_SENSOR);
+778-      }
+779-
+780-      /*--- Set final pressure switch for each point ---*/
+781-
+782-      SU2_OMP_FOR_STAT(omp_chunk_size)
+783-      for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++)
+784-        nodes->SetSensor(iPoint, fabs(iPoint_UndLapl[iPoint]) / jPoint_UndLapl[iPoint]);
+785-      END_SU2_OMP_FOR
+786-    }
+787-
+788-    /*--- MPI parallelization ---*/
+789-
+790-    InitiateComms(geometry, config, MPI_QUANTITIES::SENSOR);
+791-    CompleteComms(geometry, config, MPI_QUANTITIES::SENSOR);
+792-
+793-  }
+794-
+795-  /*!
+796-   * \brief Generic implementation of explicit iterations with a preconditioner.
+797-   * \note The preconditioner is a functor implementing the methods:
+798-   *       - compute(config, iPoint): Should prepare the preconditioner for iPoint.
+799-   *       - apply(iVar, residual[], resTruncError[]): Apply it to compute the iVar update.
+800-   *       See Explicit_Iteration for the general form of the preconditioner.
+801-   */
+802-  template<ENUM_TIME_INT IntegrationType, class ResidualPrecond>
+803-  void Explicit_Iteration_impl(ResidualPrecond& preconditioner, CGeometry *geometry,
+804-                               CSolver **solver_container, CConfig *config, unsigned short iRKStep) {
+805-
+806-    static_assert(IntegrationType == CLASSICAL_RK4_EXPLICIT ||
+807-                  IntegrationType == RUNGE_KUTTA_EXPLICIT ||
+808-                  IntegrationType == EULER_EXPLICIT);
+809-
+810-    const bool adjoint = config->GetContinuous_Adjoint();
+811-
+812-    const su2double RK_AlphaCoeff = config->Get_Alpha_RKStep(iRKStep);
+813-
+814-    /*--- Hard-coded classical RK4 coefficients. Will be added to config. ---*/
+815-    const su2double RK_FuncCoeff[] = {1.0/6.0, 1.0/3.0, 1.0/3.0, 1.0/6.0};
+816-    const su2double RK_TimeCoeff[] = {0.5, 0.5, 1.0, 1.0};
+817-
+818-    /*--- Local residual variables for current thread ---*/
+819-    su2double resMax[MAXNVAR] = {0.0}, resRMS[MAXNVAR] = {0.0};
+820-    unsigned long idxMax[MAXNVAR] = {0};
+821-
+822-    /*--- Update the solution and residuals ---*/
+823-
+824-    if (!adjoint) {
+825-      SU2_OMP_FOR_(schedule(static,omp_chunk_size) SU2_NOWAIT)
+826-      for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+827-
+828-        su2double Vol = geometry->nodes->GetVolume(iPoint) + geometry->nodes->GetPeriodicVolume(iPoint);
+829-        su2double Delta = nodes->GetDelta_Time(iPoint) / Vol;
+830-
+831-        const su2double* Res_TruncError = nodes->GetResTruncError(iPoint);
+832-        const su2double* Residual = LinSysRes.GetBlock(iPoint);
+833-
+834-        preconditioner.compute(config, iPoint);
+835-
+836-        for (unsigned short iVar = 0; iVar < nVar; iVar++) {
+837-
+838-          su2double Res = preconditioner.apply(iVar, Residual, Res_TruncError);
+839-
+840-          /*--- "Static" switch which should be optimized at compile time. ---*/
+841-          switch(IntegrationType) {
+842-
+843-            case EULER_EXPLICIT:
+844-              nodes->AddSolution(iPoint,iVar, -Res*Delta);
+845-              break;
+846-
+847-            case RUNGE_KUTTA_EXPLICIT:
+848-              nodes->AddSolution(iPoint, iVar, -Res*Delta*RK_AlphaCoeff);
+849-              break;
+850-
+851-            case CLASSICAL_RK4_EXPLICIT:
+852-            {
+853-              su2double tmp_time = -1.0*RK_TimeCoeff[iRKStep]*Delta;
+854-              su2double tmp_func = -1.0*RK_FuncCoeff[iRKStep]*Delta;
+855-
+856-              if (iRKStep < 3) {
+857-                /* Base Solution Update */
+858-                nodes->AddSolution(iPoint,iVar, tmp_time*Res);
+859-
+860-                /* New Solution Update */
+861-                nodes->AddSolution_New(iPoint,iVar, tmp_func*Res);
+862-              } else {
+863-                nodes->SetSolution(iPoint, iVar, nodes->GetSolution_New(iPoint, iVar) + tmp_func*Res);
+864-              }
+865-            }
+866-            break;
+867-          }
+868-
+869-          /*--- Update residual information for current thread. ---*/
+870-          ResidualReductions_PerThread(iPoint, iVar, Res, resRMS, resMax, idxMax);
+871-        }
+872-      }
+873-      END_SU2_OMP_FOR
+874-      /*--- Reduce residual information over all threads in this rank. ---*/
+875-      ResidualReductions_FromAllThreads(geometry, config, resRMS, resMax, idxMax);
+876-
+877-    }
+878-
+879-    /*--- MPI solution ---*/
+880-
+881-    InitiateComms(geometry, config, MPI_QUANTITIES::SOLUTION);
+882-    CompleteComms(geometry, config, MPI_QUANTITIES::SOLUTION);
+883-
+884-    if (!adjoint) {
+885-      /*--- For verification cases, compute the global error metrics. ---*/
+886-      ComputeVerificationError(geometry, config);
+887-    }
+888-
+889-  }
+890-
+891-  /*!
+892-   * \brief Generic implementation of explicit iterations without preconditioner.
+========== EXPLICIT INTEGRATION ==========
+895:  FORCEINLINE void Explicit_Iteration(CGeometry *geometry, CSolver **solver_container, CConfig *config, unsigned short iRKStep) {
+896-    struct Identity {
+897-      FORCEINLINE void compute(const CConfig*, unsigned long) {}
+898-      FORCEINLINE su2double apply(unsigned short iVar, const su2double* res, const su2double* resTrunc) {
+899-        return res[iVar] + resTrunc[iVar];
+900-      }
+901-    } precond;
+902-
+903-    Explicit_Iteration_impl<IntegrationType>(precond, geometry, solver_container, config, iRKStep);
+904-  }
+905-
+906-  /*!
+907-   * \brief Generic implementation to prepare an implicit iteration with an optional preconditioner applied to the diagonal.
+908-   * \tparam DiagonalPrecond - A function object implementing:
+909-   *         - active: A boolean variable to determine if the preconditioner should be used.
+910-   *         - (config, iPoint, delta): Compute and return a matrix type compatible with the Jacobian matrix,
+911-   *           where "delta" is V/dt.
+912-   */
+913-  template<class DiagonalPrecond>
+914-  void PrepareImplicitIteration_impl(DiagonalPrecond& preconditioner, CGeometry *geometry, CConfig *config) {
+915-
+916-    const bool implicit = (config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT);
+917-
+918-    /*--- Local residual variables for current thread ---*/
+919-    su2double resMax[MAXNVAR] = {0.0}, resRMS[MAXNVAR] = {0.0};
+920-    unsigned long idxMax[MAXNVAR] = {0};
+921-
+922-    /*--- Add pseudotime term to Jacobian. ---*/
+923-
+924-    if (implicit) {
+925-      SU2_OMP_FOR_(schedule(static,omp_chunk_size) SU2_NOWAIT)
+926-      for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+927-
+928-        /*--- Modify matrix diagonal to improve diagonal dominance. ---*/
+929-
+930-        if (nodes->GetDelta_Time(iPoint) != 0.0) {
+931-
+932-          su2double Vol = geometry->nodes->GetVolume(iPoint) + geometry->nodes->GetPeriodicVolume(iPoint);
+933-
+934-          su2double Delta = Vol / nodes->GetDelta_Time(iPoint);
+935-
+936-          if (preconditioner.active)
+937-            Jacobian.AddBlock2Diag(iPoint, preconditioner(config, iPoint, Delta));
+938-          else
+939-            Jacobian.AddVal2Diag(iPoint, Delta);
+940-        }
+941-        else {
+942-          Jacobian.SetVal2Diag(iPoint, 1.0);
+943-        }
+944-      }
+945-      END_SU2_OMP_FOR
+946-    }
+947-
+948-    /*--- Right hand side of the system (-Residual) and initial guess (x = 0) ---*/
+949-
+950-    SU2_OMP_FOR_(schedule(static,omp_chunk_size) SU2_NOWAIT)
+951-    for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+952-
+953-      /*--- Multigrid contribution to residual. ---*/
+954-
+955-      su2double* local_Res_TruncError = nodes->GetResTruncError(iPoint);
+956-
+957-      if (nodes->GetDelta_Time(iPoint) == 0.0) {
+958-        for (unsigned short iVar = 0; iVar < nVar; iVar++) {
+959-          LinSysRes(iPoint,iVar) = 0.0;
+960-          local_Res_TruncError[iVar] = 0.0;
+961-        }
+962-      }
+963-
+964-      for (unsigned short iVar = 0; iVar < nVar; iVar++) {
+965-        LinSysRes(iPoint, iVar) = -(LinSysRes(iPoint, iVar) + local_Res_TruncError[iVar]);
+966-        LinSysSol(iPoint, iVar) = 0.0;
+967-
+968-        /*--- "Add" residual at (iPoint,iVar) to local residual variables. ---*/
+969-        ResidualReductions_PerThread(iPoint, iVar, LinSysRes(iPoint, iVar), resRMS, resMax, idxMax);
+970-      }
+971-    }
+972-    END_SU2_OMP_FOR
+973-
+974-    /*--- "Add" residuals from all threads to global residual variables. ---*/
+975-    ResidualReductions_FromAllThreads(geometry, config, resRMS, resMax, idxMax);
+976-
+977-  }
+978-
+979-  /*!
+980-   * \brief Generic implementation to complete an implicit iteration, i.e. update the solution.
+981-   * \tparam compute_ur - Whether to use automatic under-relaxation for the update.
+982-   */
+983-  template<bool compute_ur>
+984-  void CompleteImplicitIteration_impl(CGeometry *geometry, CConfig *config) {
+985-
+986-    if (compute_ur) ComputeUnderRelaxationFactor(config);
+987-
+988-    /*--- Update solution with under-relaxation and communicate it. ---*/
+989-
+990-    if (!config->GetContinuous_Adjoint()) {
+991-      SU2_OMP_FOR_STAT(omp_chunk_size)
+992-      for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+993-        for (unsigned short iVar = 0; iVar < nVar; iVar++) {
+994-          nodes->AddSolution(iPoint, iVar, nodes->GetUnderRelaxation(iPoint)*LinSysSol[iPoint*nVar+iVar]);
+995-        }
+996-      }
+997-      END_SU2_OMP_FOR
+998-    }
+999-
+1000-    for (unsigned short iPeriodic = 1; iPeriodic <= config->GetnMarker_Periodic()/2; iPeriodic++) {
+1001-      InitiatePeriodicComms(geometry, config, iPeriodic, PERIODIC_IMPLICIT);
+1002-      CompletePeriodicComms(geometry, config, iPeriodic, PERIODIC_IMPLICIT);
+1003-    }
+1004-
+1005-    InitiateComms(geometry, config, MPI_QUANTITIES::SOLUTION);
+1006-    CompleteComms(geometry, config, MPI_QUANTITIES::SOLUTION);
+1007-
+1008-    /*--- For verification cases, compute the global error metrics. ---*/
+1009-    ComputeVerificationError(geometry, config);
+1010-  }
+1011-
+1012-  /*!
+1013-   * \brief Evaluate the vorticity and strain rate magnitude.
+1014-   */
+1015-  void ComputeVorticityAndStrainMag(const CConfig& config, const CGeometry *geometry, unsigned short iMesh);
+1016-
+1017-  /*!
+1018-   * \brief Destructor.
+1019-   */
+1020-  ~CFVMFlowSolverBase();
+1021-
+1022- public:
+1023-
+1024-  /*!
+1025-   * \brief Set the new solution variables to the current solution value for classical RK.
+1026-   */
+1027-  inline void Set_NewSolution() final { nodes->SetSolution_New(); }
+1028-
+1029-  /*!
+1030-   * \brief Load a solution from a restart file.
+1031-   * \param[in] geometry - Geometrical definition of the problem.
+1032-   * \param[in] solver - Container vector with all of the solvers.
+1033-   * \param[in] config - Definition of the particular problem.
+1034-   * \param[in] iter - Current external iteration number.
+1035-   * \param[in] update_geo - Flag for updating coords and grid velocity.
+1036-   */
+1037-  void LoadRestart(CGeometry **geometry, CSolver ***solver, CConfig *config, int iter, bool update_geo) override;
+1038-
+1039-  /*!
+1040-   * \brief Set the initial condition for the Euler Equations.
+1041-   * \param[in] geometry - Geometrical definition of the problem.
+1042-   * \param[in] solver_container - Container with all the solutions.
+1043-   * \param[in] config - Definition of the particular problem.
+1044-   * \param[in] ExtIter - External iteration.
+1045-   */
+1046-  void SetInitialCondition(CGeometry **geometry, CSolver ***solver_container, CConfig *config, unsigned long ExtIter) override;
+1047-
+1048-  /*!
+1049-   * \brief Compute the gradient of the primitive variables using Green-Gauss method,
+1050-   *        and stores the result in the <i>Gradient_Primitive</i> variable.
+1051-   * \param[in] geometry - Geometrical definition of the problem.
+1052-   * \param[in] config - Definition of the particular problem.
+1053-   * \param[in] reconstruction - indicator that the gradient being computed is for upwind reconstruction.
+1054-   */
+1055-  void SetPrimitive_Gradient_GG(CGeometry* geometry, const CConfig* config, bool reconstruction = false) override;
+1056-
+1057-  /*!
+1058-   * \brief Compute the gradient of the primitive variables using a Least-Squares method,
+1059-   *        and stores the result in the <i>Gradient_Primitive</i> variable.
+1060-   * \param[in] geometry - Geometrical definition of the problem.
+1061-   * \param[in] config - Definition of the particular problem.
+1062-   * \param[in] reconstruction - indicator that the gradient being computed is for upwind reconstruction.
+1063-   */
+1064-  void SetPrimitive_Gradient_LS(CGeometry* geometry, const CConfig* config, bool reconstruction = false) final;
+1065-
+1066-  /*!
+1067-   * \brief Compute the limiter of the primitive variables.
+1068-   * \param[in] geometry - Geometrical definition of the problem.
+1069-   * \param[in] config - Definition of the particular problem.
+1070-   */
+1071-  void SetPrimitive_Limiter(CGeometry* geometry, const CConfig* config) final;
+1072-
+1073-  /*!
+1074-   * \brief Implementation of implicit Euler iteration.
+1075-   */
+1076-  void ImplicitEuler_Iteration(CGeometry *geometry, CSolver **solver_container, CConfig *config) final;
+1077-
+1078-  /*!
+1079-   * \brief Set the total residual adding the term that comes from the Dual Time Strategy.
+1080-   * \param[in] geometry - Geometrical definition of the problem.
+1081-   * \param[in] solver_container - Container vector with all the solutions.
+1082-   * \param[in] config - Definition of the particular problem.
+1083-   * \param[in] iRKStep - Current step of the Runge-Kutta iteration.
+1084-   * \param[in] iMesh - Index of the mesh in multigrid computations.
+1085-   * \param[in] RunTime_EqSystem - System of equations which is going to be solved.
+1086-   */
+1087-  void SetResidual_DualTime(CGeometry *geometry, CSolver **solver_container, CConfig *config, unsigned short iRKStep,
+1088-                            unsigned short iMesh, unsigned short RunTime_EqSystem) override;
+1089-
+1090-  /*!
+1091-   * \brief Set a uniform inlet profile
+1092-   *
+1093-   * The values at the inlet are set to match the values specified for
+1094-   * inlets in the configuration file.
+1095-   *
+1096-   * \param[in] config - Definition of the particular problem.
+1097-   * \param[in] iMarker - Surface marker where the coefficient is computed.
+1098-   */
+1099-  void SetUniformInlet(const CConfig* config, unsigned short iMarker) final;
+1100-
+1101-  /*!
+1102-   * \brief Store of a set of provided inlet profile values at a vertex.
+1103-   * \param[in] val_inlet - vector containing the inlet values for the current vertex.
+1104-   * \param[in] iMarker - Index of the surface marker.
+1105-   * \param[in] iVertex - Vertex of the marker <i>iMarker</i> where the inlet is being set.
+1106-   */
+1107-  void SetInletAtVertex(const su2double* val_inlet, unsigned short iMarker, unsigned long iVertex) final;
+1108-
+1109-  /*!
+1110-   * \brief Get the set of values imposed at an inlet.
+1111-   * \param[in] iMarker - Index of the surface marker.
+1112-   * \param[in] iVertex - Vertex of the marker <i>iMarker</i> where the inlet is being set.
+1113-   * \param[in] geometry - Geometrical definition of the problem.
+1114-   * \param[in,out] val_inlet - vector returning the inlet values for the current vertex.
+1115-   * \return Value of the face area at the vertex.
+1116-   */
+1117-  su2double GetInletAtVertex(unsigned short iMarker, unsigned long iVertex,
+1118-                             const CGeometry* geometry, su2double* val_inlet) const final;
+1119-
+1120-  /*!
+1121-   * \author T. Kattmann
+1122-   * \brief Impose via the residual the Euler wall boundary condition.
+1123-   * \param[in] geometry - Geometrical definition of the problem.
+1124-   * \param[in] solver_container - Container vector with all the solutions.
+1125-   * \param[in] conv_numerics - Description of the numerical method.
+1126-   * \param[in] visc_numerics - Description of the numerical method.
+1127-   * \param[in] config - Definition of the particular problem.
+1128-   * \param[in] val_marker - Surface marker where the boundary condition is applied.
+1129-   */
+1130-  inline void BC_Euler_Wall(CGeometry* geometry, CSolver** solver_container, CNumerics* conv_numerics,
+1131-                            CNumerics* visc_numerics, CConfig* config, unsigned short val_marker) final {
+1132-    /*--- Call the equivalent symmetry plane boundary condition. ---*/
+1133-    BC_Sym_Plane(geometry, solver_container, conv_numerics, visc_numerics, config, val_marker);
+1134-  }
+1135-
+1136-  void MultigridProjectEulerWall(CGeometry* geometry, const CConfig* config, bool use_solution_old) override;
+1137-
+1138-  /*!
+1139-   * \author T. Kattmann
+1140-   * \brief Impose the symmetry boundary condition using the residual.
+1141-   * \param[in] geometry - Geometrical definition of the problem.
+1142-   * \param[in] solver_container - Container vector with all the solutions.
+1143-   * \param[in] conv_numerics - Description of the numerical method.
+1144-   * \param[in] visc_numerics - Description of the numerical method.
+1145-   * \param[in] config - Definition of the particular problem.
+========== NEMO TIME STEP ==========
+704:void CNEMOEulerSolver::SetTime_Step(CGeometry *geometry, CSolver **solver_container, CConfig *config,
+705-                                    unsigned short iMesh, unsigned long Iteration) {
+706-  SU2_ZONE_SCOPED
+707-
+708-  /*--- Define an object to compute the speed of sound. ---*/
+709-  struct SoundSpeed {
+710-    FORCEINLINE su2double operator() (const CNEMOEulerVariable& nodes, unsigned long iPoint, unsigned long jPoint) const {
+711-      return 0.5 * (nodes.GetSoundSpeed(iPoint) + nodes.GetSoundSpeed(jPoint));
+712-    }
+713-
+714-    FORCEINLINE su2double operator() (const CNEMOEulerVariable& nodes, unsigned long iPoint) const {
+715-      return nodes.GetSoundSpeed(iPoint);
+716-    }
+717-
+718-  } soundSpeed;
+719-
+720-  /*--- Define an object to compute the viscous eigenvalue. ---*/
+721-  struct LambdaVisc {
+722-    FORCEINLINE su2double lambda(su2double lamVisc, su2double eddyVisc, su2double rho, su2double k, su2double cv) const {
+723-      /*--- Determine the viscous spectral radius and apply it to the control volume ---*/
+724-      const su2double Lambda_1 = (4.0/3.0)*(lamVisc + eddyVisc);
+725-      return (Lambda_1 + k/cv)/rho;
+726-    }
+727-
+728-    FORCEINLINE su2double operator() (const CNEMOEulerVariable& nodes, unsigned long iPoint, unsigned long jPoint) const {
+729-      const su2double lamVisc = 0.5*(nodes.GetLaminarViscosity(iPoint) + nodes.GetLaminarViscosity(jPoint));
+730-      const su2double eddyVisc = 0.5*(nodes.GetEddyViscosity(iPoint) + nodes.GetEddyViscosity(jPoint));
+731-      const su2double thermalCond = 0.5*(nodes.GetThermalConductivity(iPoint) + nodes.GetThermalConductivity(jPoint) +
+732-                                   nodes.GetThermalConductivity_ve(iPoint) + nodes.GetThermalConductivity_ve(jPoint));
+733-      const su2double density = 0.5*(nodes.GetDensity(iPoint) + nodes.GetDensity(jPoint));
+734-      const su2double cv = 0.5*(nodes.GetRhoCv_tr(iPoint) + nodes.GetRhoCv_ve(iPoint) +
+735-                          nodes.GetRhoCv_tr(jPoint) + nodes.GetRhoCv_ve(jPoint))/ density;
+736-      return lambda(lamVisc, eddyVisc, density, thermalCond, cv);
+737-    }
+738-
+739-    FORCEINLINE su2double operator() (const CNEMOEulerVariable& nodes, unsigned long iPoint) const {
+740-      const su2double lamVisc = nodes.GetLaminarViscosity(iPoint);
+741-      const su2double eddyVisc = nodes.GetEddyViscosity(iPoint);
+742-      const su2double thermalCond = nodes.GetThermalConductivity(iPoint) + nodes.GetThermalConductivity_ve(iPoint);
+743-      const su2double density = nodes.GetDensity(iPoint);
+744-      const su2double cv = (nodes.GetRhoCv_tr(iPoint) + nodes.GetRhoCv_ve(iPoint))/ density;
+745-      return lambda(lamVisc, eddyVisc, density, thermalCond, cv);
+746-    }
+747-
+748-  } lambdaVisc;
+749-
+750-  /*--- Now instantiate the generic implementation with the two functors above. ---*/
+751-
+752-  SetTime_Step_impl(soundSpeed, lambdaVisc, geometry, solver_container, config, iMesh, Iteration);
+753-
+754-}
+755-
+756-void CNEMOEulerSolver::SetMax_Eigenvalue(CGeometry *geometry, CConfig *config) {
+757-  SU2_ZONE_SCOPED
+758-
+759-  /*--- Define an object to compute the speed of sound. ---*/
+760-  struct SoundSpeed {
+761-    FORCEINLINE su2double operator() (const CNEMOEulerVariable& nodes, unsigned long iPoint, unsigned long jPoint) const {
+762-      return 0.5 * (nodes.GetSoundSpeed(iPoint) + nodes.GetSoundSpeed(jPoint));
+763-    }
+764-
+765-    FORCEINLINE su2double operator() (const CNEMOEulerVariable& nodes, unsigned long iPoint) const {
+766-      return nodes.GetSoundSpeed(iPoint);
+767-    }
+768-
+769-  } soundSpeed;
+770-
+771-  /*--- Instantiate generic implementation. ---*/
+772-
+773-  SetMax_Eigenvalue_impl(soundSpeed, geometry, config);
+774-
+775-}
+776-
+777-void CNEMOEulerSolver::Centered_Residual(CGeometry *geometry, CSolver **solver_container, CNumerics **numerics_container,
+778-                                         CConfig *config, unsigned short iMesh, unsigned short iRKStep) {
+779-  SU2_ZONE_SCOPED
+780-
+781-  CNumerics* numerics = numerics_container[CONV_TERM];
+782-
+783-  /*--- Set booleans based on config settings ---*/
+784-  const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
+785-
+786-  for (auto iEdge = 0ul; iEdge < geometry->GetnEdge(); iEdge++) {
+787-
+788-    /*--- Points in edge, set normal vectors, and number of neighbors ---*/
+789-    const auto iPoint = geometry->edges->GetNode(iEdge, 0);
+790-    const auto jPoint = geometry->edges->GetNode(iEdge, 1);
+791-    numerics->SetNormal(geometry->edges->GetNormal(iEdge));
+792-    numerics->SetNeighbor(geometry->nodes->GetnNeighbor(iPoint),
+793-                          geometry->nodes->GetnNeighbor(jPoint));
+794-
+795-    /*--- Pass conservative & primitive variables w/o reconstruction to CNumerics ---*/
+796-    numerics->SetConservative(nodes->GetSolution(iPoint),  nodes->GetSolution(jPoint));
+797-    numerics->SetPrimitive   (nodes->GetPrimitive(iPoint), nodes->GetPrimitive(jPoint));
+798-
+799-    /*--- Pass supplementary information to CNumerics ---*/
+800-    numerics->SetdPdU  ( nodes->GetdPdU(iPoint),   nodes->GetdPdU(jPoint));
+801-    numerics->SetdTdU  ( nodes->GetdTdU(iPoint),   nodes->GetdTdU(jPoint));
+802-    numerics->SetdTvedU( nodes->GetdTvedU(iPoint), nodes->GetdTvedU(jPoint));
+803-    numerics->SetEve   ( nodes->GetEve(iPoint),    nodes->GetEve(jPoint));
+804-    numerics->SetCvve  ( nodes->GetCvve(iPoint),   nodes->GetCvve(jPoint));
+========== NEMO RUNGE KUTTA ==========
+2764:void CNEMOEulerSolver::ExplicitRK_Iteration(CGeometry *geometry, CSolver **solver_container,
+2765-                                            CConfig *config, unsigned short iRKStep) {
+2766-  SU2_ZONE_SCOPED
+2767-
+2768-  /*--- REV17A: diagnostic of assembled species mass residuals.
+2769-        Initial serial test; no changes to the numerical solution. ---*/
+2770-  if (iRKStep == 0 && SU2_MPI::GetSize() == 1) {
+2771-
+2772-    su2double massResidualSum = 0.0;
+2773-    su2double massResidualAbs = 0.0;
+2774-    su2double massResidualEffectiveSum = 0.0;
+2775-    su2double massResidualEffectiveAbs = 0.0;
+2776-
+2777-    for (unsigned long iPoint = 0; iPoint < nPointDomain; ++iPoint) {
+2778-
+2779-      const su2double* residual = LinSysRes.GetBlock(iPoint);
+2780-      const su2double* trunc = nodes->GetResTruncError(iPoint);
+2781-
+2782-      su2double localMassResidual = 0.0;
+2783-      su2double localMassResidualEffective = 0.0;
+2784-
+2785-      for (unsigned short iSpecies = 0; iSpecies < nSpecies; ++iSpecies) {
+2786-        localMassResidual += residual[iSpecies];
+2787-        localMassResidualEffective += residual[iSpecies] + trunc[iSpecies];
+2788-      }
+2789-
+2790-      massResidualSum += localMassResidual;
+2791-      massResidualAbs += fabs(localMassResidual);
+2792-
+2793-      massResidualEffectiveSum += localMassResidualEffective;
+2794-      massResidualEffectiveAbs += fabs(localMassResidualEffective);
+2795-    }
+2796-
+2797-    std::cout
+2798-      << "[REV17A_MASS_RESIDUAL]"
+2799-      << " Sum=" << massResidualSum
+2800-      << " Abs=" << massResidualAbs
+2801-      << " EffectiveSum=" << massResidualEffectiveSum
+2802-      << " EffectiveAbs=" << massResidualEffectiveAbs
+2803-      << std::endl;
+2804-  }
+2805-
+2806-  /*--- REV17G: weighted total mass residual ---*/
+2807-  if (config->GetAxisymmetric() &&
+2808-      SU2_MPI::GetSize() == 1 &&
+2809-      omp_get_max_threads() == 1) {
+2810-
+2811-    su2double weightedTotal = 0.0;
+2812-    su2double weightedAbs = 0.0;
+2813-    su2double weightedEffective = 0.0;
+2814-    su2double weightedEffectiveAbs = 0.0;
+2815-
+2816-    for (unsigned long iPoint = 0;
+2817-         iPoint < nPointDomain; ++iPoint) {
+2818-
+2819-      const su2double* res =
+2820-          LinSysRes.GetBlock(iPoint);
+2821-
+2822-      const su2double* trunc =
+2823-          nodes->GetResTruncError(iPoint);
+2824-
+2825-      const su2double radius =
+2826-          geometry->nodes->GetCoord(iPoint)[1];
+2827-
+2828-      const su2double weight =
+2829-          2.0 * PI_NUMBER * radius;
+2830-
+2831-      su2double localMass = 0.0;
+2832-      su2double localEffective = 0.0;
+2833-
+2834-      for (unsigned short iSpecies = 0;
+2835-           iSpecies < nSpecies; ++iSpecies) {
+2836-
+2837-        localMass += res[iSpecies];
+2838-        localEffective +=
+2839-            res[iSpecies] + trunc[iSpecies];
+2840-      }
+2841-
+2842-      weightedTotal += weight * localMass;
+2843-      weightedAbs += fabs(weight * localMass);
+2844-
+2845-      weightedEffective += weight * localEffective;
+2846-      weightedEffectiveAbs +=
+2847-          fabs(weight * localEffective);
+2848-    }
+2849-
+2850-    std::cout << "[REV17G_TOTAL]"
+2851-              << " RK=" << iRKStep
+2852-              << " Weighted_g_s="
+2853-              << 1000.0 * weightedTotal
+2854-              << " Abs_g_s="
+2855-              << 1000.0 * weightedAbs
+2856-              << " Effective_g_s="
+2857-              << 1000.0 * weightedEffective
+2858-              << " EffectiveAbs_g_s="
+2859-              << 1000.0 * weightedEffectiveAbs
+2860-              << std::endl;
+2861-  }
+2862-
+2863-  Explicit_Iteration<RUNGE_KUTTA_EXPLICIT>(geometry, solver_container, config, iRKStep);
+2864-}
+2865-
+2866-void CNEMOEulerSolver::ClassicalRK4_Iteration(CGeometry *geometry, CSolver **solver_container,
+2867-                                              CConfig *config, unsigned short iRKStep) {
+2868-  SU2_ZONE_SCOPED
+2869-
+2870-  Explicit_Iteration<CLASSICAL_RK4_EXPLICIT>(geometry, solver_container, config, iRKStep);
+2871-}
+2872-
+2873-void CNEMOEulerSolver::ExplicitEuler_Iteration(CGeometry *geometry, CSolver **solver_container, CConfig *config) {
+2874-  SU2_ZONE_SCOPED
+2875-
+2876-  Explicit_Iteration<EULER_EXPLICIT>(geometry, solver_container, config, 0);
+2877-}
+2878-
+2879-void CNEMOEulerSolver::PrepareImplicitIteration(CGeometry *geometry, CSolver**, CConfig *config) {
+2880-  SU2_ZONE_SCOPED
+2881-
+2882-  struct DummyPrec {
+2883-    const bool active = false;
+2884-    FORCEINLINE su2double** operator() (const CConfig*, unsigned long, su2double) const { return nullptr; }
+2885-  } precond;
+2886-
+2887-  PrepareImplicitIteration_impl(precond, geometry, config);
+2888-}
+2889-
+2890-void CNEMOEulerSolver::CompleteImplicitIteration(CGeometry *geometry, CSolver**, CConfig *config) {
+2891-  SU2_ZONE_SCOPED
+2892-
+2893-  CompleteImplicitIteration_impl<true>(geometry, config);
+2894-}
+========== NEMO VISCOUS TIME STEP ==========
+========== FUNCTION LOCATIONS ==========
+83:  su2double Global_Delta_Time = 0.0, /*!< \brief Time-step for TIME_STEPPING time marching strategy. */
+372:   * \tparam LambdaViscFunc - Function object to compute the viscous lambda.
+375:  template<class SoundSpeedFunc, class LambdaViscFunc>
+376:  FORCEINLINE void SetTime_Step_impl(const SoundSpeedFunc& soundSpeed,
+377:                                     const LambdaViscFunc& lambdaVisc,
+395:    ompMasterAssignBarrier(Min_Delta_Time,1e30, Max_Delta_Time,0.0, Global_Delta_UnstTimeND,1e30);
+506:        su2double Vol = geometry->nodes->GetVolume(iPoint);
+509:          su2double Local_Delta_Time = nodes->GetLocalCFL(iPoint)*Vol / nodes->GetMax_Lambda_Inv(iPoint);
+513:            Local_Delta_Time = min(Local_Delta_Time, dt_visc);
+516:          minDt = min(minDt, Local_Delta_Time);
+517:          maxDt = max(maxDt, Local_Delta_Time);
+519:          nodes->SetDelta_Time(iPoint, min(Local_Delta_Time, config->GetMax_DeltaTime()));
+522:          nodes->SetDelta_Time(iPoint,0.0);
+528:      atomicMin(minDt, Min_Delta_Time);
+529:      atomicMax(maxDt, Max_Delta_Time);
+537:        SU2_MPI::Allreduce(&Min_Delta_Time, &rbuf_time, 1, MPI_DOUBLE, MPI_MIN, SU2_MPI::GetComm());
+538:        Min_Delta_Time = rbuf_time;
+540:        SU2_MPI::Allreduce(&Max_Delta_Time, &rbuf_time, 1, MPI_DOUBLE, MPI_MAX, SU2_MPI::GetComm());
+541:        Max_Delta_Time = rbuf_time;
+543:      Global_Delta_Time = Min_Delta_Time;
+555:          Global_Delta_Time = config->GetDelta_UnstTime();
+558:          Global_Delta_Time = Min_Delta_Time;
+560:        Max_Delta_Time = Global_Delta_Time;
+562:        config->SetDelta_UnstTimeND(Global_Delta_Time);
+571:        nodes->SetDelta_Time(iPoint, Global_Delta_Time);
+587:        glbDtND = min(glbDtND, config->GetUnst_CFL()*Global_Delta_Time / nodes->GetLocalCFL(iPoint));
+607:        su2double dt = min((2.0/3.0)*config->GetDelta_UnstTimeND(), nodes->GetDelta_Time(iPoint));
+608:        nodes->SetDelta_Time(iPoint, dt);
+622:  FORCEINLINE void SetMax_Eigenvalue_impl(const SoundSpeedFunc& soundSpeed, CGeometry *geometry, const CConfig *config) {
+800:   *       See Explicit_Iteration for the general form of the preconditioner.
+803:  void Explicit_Iteration_impl(ResidualPrecond& preconditioner, CGeometry *geometry,
+828:        su2double Vol = geometry->nodes->GetVolume(iPoint) + geometry->nodes->GetPeriodicVolume(iPoint);
+829:        su2double Delta = nodes->GetDelta_Time(iPoint) / Vol;
+895:  FORCEINLINE void Explicit_Iteration(CGeometry *geometry, CSolver **solver_container, CConfig *config, unsigned short iRKStep) {
+903:    Explicit_Iteration_impl<IntegrationType>(precond, geometry, solver_container, config, iRKStep);
+930:        if (nodes->GetDelta_Time(iPoint) != 0.0) {
+932:          su2double Vol = geometry->nodes->GetVolume(iPoint) + geometry->nodes->GetPeriodicVolume(iPoint);
+934:          su2double Delta = Vol / nodes->GetDelta_Time(iPoint);
+957:      if (nodes->GetDelta_Time(iPoint) == 0.0) {
+========== NEMO FUNCTION LOCATIONS ==========
+SU2_CFD/src/solvers/CNEMOEulerSolver.cpp:629:    SetMax_Eigenvalue(geometry, config);
+SU2_CFD/src/solvers/CNEMOEulerSolver.cpp:704:void CNEMOEulerSolver::SetTime_Step(CGeometry *geometry, CSolver **solver_container, CConfig *config,
+SU2_CFD/src/solvers/CNEMOEulerSolver.cpp:721:  struct LambdaVisc {
+SU2_CFD/src/solvers/CNEMOEulerSolver.cpp:752:  SetTime_Step_impl(soundSpeed, lambdaVisc, geometry, solver_container, config, iMesh, Iteration);
+SU2_CFD/src/solvers/CNEMOEulerSolver.cpp:756:void CNEMOEulerSolver::SetMax_Eigenvalue(CGeometry *geometry, CConfig *config) {
+SU2_CFD/src/solvers/CNEMOEulerSolver.cpp:773:  SetMax_Eigenvalue_impl(soundSpeed, geometry, config);
+SU2_CFD/src/solvers/CNEMOEulerSolver.cpp:2764:void CNEMOEulerSolver::ExplicitRK_Iteration(CGeometry *geometry, CSolver **solver_container,
+SU2_CFD/src/solvers/CNEMOEulerSolver.cpp:2863:  Explicit_Iteration<RUNGE_KUTTA_EXPLICIT>(geometry, solver_container, config, iRKStep);
+SU2_CFD/src/solvers/CNEMOEulerSolver.cpp:2870:  Explicit_Iteration<CLASSICAL_RK4_EXPLICIT>(geometry, solver_container, config, iRKStep);
+SU2_CFD/src/solvers/CNEMOEulerSolver.cpp:2876:  Explicit_Iteration<EULER_EXPLICIT>(geometry, solver_container, config, 0);
+SU2_CFD/include/solvers/CNEMOEulerSolver.hpp:82:  void SetMax_Eigenvalue(CGeometry *geometry, CConfig *config);
+SU2_CFD/include/solvers/CNEMOEulerSolver.hpp:127:  void SetTime_Step(CGeometry *geometry, CSolver **solver_container,
+SU2_CFD/include/solvers/CNEMOEulerSolver.hpp:326:  void ExplicitRK_Iteration(CGeometry *geometry, CSolver **solver_container,
+========== AXISYMMETRIC GEOMETRY CLASS ==========
+#pragma once
+
+#include <array>
+#include <cmath>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+class CAxisymmetricGeometry {
+public:
+
+  using Vec2 = std::array<double, 2>;
+  using EdgeKey = std::pair<unsigned long, unsigned long>;
+  using BoundaryKey = std::pair<std::string, unsigned long>;
+
+  struct NodeData {
+    double z;
+    double r;
+    double area2D;
+    double volume;
+  };
+
+private:
+
+  std::map<unsigned long, NodeData> nodes_;
+  std::map<EdgeKey, Vec2> edges_;
+  std::map<BoundaryKey, Vec2> boundaries_;
+
+  static std::vector<std::string> Split(
+      const std::string& line) {
+
+    std::vector<std::string> fields;
+    std::stringstream ss(line);
+    std::string field;
+
+    while (std::getline(ss, field, ',')) {
+      fields.push_back(field);
+    }
+
+    return fields;
+  }
+
+  static unsigned long ParseID(
+      const std::string& value) {
+
+    const double x = std::stod(value);
+
+    if (!std::isfinite(x) || x < 0.0 ||
+        std::floor(x) != x || x > 1.0e12) {
+      throw std::runtime_error("Invalid point ID");
+    }
+
+    return static_cast<unsigned long>(x);
+  }
+
+  static double ParseValue(
+      const std::string& value) {
+
+    const double x = std::stod(value);
+
+    if (!std::isfinite(x)) {
+      throw std::runtime_error("Non-finite geometry value");
+    }
+
+    return x;
+  }
+
+public:
+
+  void Load(const std::string& directory) {
+
+    nodes_.clear();
+    edges_.clear();
+    boundaries_.clear();
+
+    std::string line;
+
+    // =========================================
+    // 1. Physical control volumes
+    // =========================================
+
+    {
+      std::ifstream file(
+          directory + "/rev26c_geometry.csv");
+
+      if (!file)
+        throw std::runtime_error("Cannot open node CSV");
+
+      std::getline(file, line);
+
+      while (std::getline(file, line)) {
+
+        if (line.empty()) continue;
+
+        const auto f = Split(line);
+
+        if (f.size() != 8)
+          throw std::runtime_error("Invalid node CSV row");
+
+        const auto id = ParseID(f[0]);
+
+        NodeData data{
+          ParseValue(f[1]),
+          ParseValue(f[2]),
+          ParseValue(f[3]),
+          ParseValue(f[4])
+        };
+
+        if (data.volume <= 0.0 ||
+            data.area2D <= 0.0 ||
+            data.r < 0.0)
+          throw std::runtime_error("Invalid control volume");
+
+        if (!nodes_.emplace(id, data).second)
+          throw std::runtime_error("Duplicate node ID");
+      }
+    }
+
+    // =========================================
+    // 2. Internal physical face normals
+    // =========================================
+
+    {
+      std::ifstream file(
+          directory + "/rev26d_internal_faces.csv");
+
+      if (!file)
+        throw std::runtime_error("Cannot open edge CSV");
+
+      std::getline(file, line);
+
+      while (std::getline(file, line)) {
+
+        if (line.empty()) continue;
+
+        const auto f = Split(line);
+
+        if (f.size() != 8)
+          throw std::runtime_error("Invalid edge CSV row");
+
+        auto i = ParseID(f[0]);
+        auto j = ParseID(f[1]);
+
+        Vec2 normal{
+          ParseValue(f[4]),
+          ParseValue(f[5])
+        };
+
+        if (i == j || !nodes_.count(i) || !nodes_.count(j))
+          throw std::runtime_error("Invalid edge connectivity");
+
+        if (i > j) {
+          std::swap(i, j);
+          normal[0] *= -1.0;
+          normal[1] *= -1.0;
+        }
+
+        if (!edges_.emplace(
+              EdgeKey{i,j}, normal).second)
+          throw std::runtime_error("Duplicate internal edge");
+      }
+    }
+
+    // =========================================
+    // 3. Physical boundary face normals
+    // =========================================
+
+    {
+      std::ifstream file(
+          directory + "/rev26d_boundary_faces.csv");
+
+      if (!file)
+        throw std::runtime_error("Cannot open boundary CSV");
+
+      std::getline(file, line);
+
+      while (std::getline(file, line)) {
+
+        if (line.empty()) continue;
+
+        const auto f = Split(line);
+
+        if (f.size() != 4)
+          throw std::runtime_error("Invalid boundary CSV row");
+
+        const auto id = ParseID(f[1]);
+
+        if (!nodes_.count(id))
+          throw std::runtime_error("Unknown boundary node");
+
+        auto& normal = boundaries_[{f[0], id}];
+
+        normal[0] += ParseValue(f[2]);
+        normal[1] += ParseValue(f[3]);
+      }
+    }
+
+    if (nodes_.empty() || edges_.empty() ||
+        boundaries_.empty())
+      throw std::runtime_error("Empty geometry");
+  }
+
+  const NodeData& GetNode(unsigned long id) const {
+    return nodes_.at(id);
+  }
+
+  double GetVolume(unsigned long id) const {
+    return nodes_.at(id).volume;
+  }
+
+  double GetArea2D(unsigned long id) const {
+    return nodes_.at(id).area2D;
+  }
+
+  Vec2 GetInternalNormal(
+      unsigned long i, unsigned long j) const {
+
+    if (i < j)
+      return edges_.at({i,j});
+
+    auto normal = edges_.at({j,i});
+
+    return {-normal[0], -normal[1]};
+  }
+
+  Vec2 GetBoundaryNormal(
+      const std::string& marker,
+      unsigned long id) const {
+
+    return boundaries_.at({marker,id});
+  }
+
+  std::size_t GetNumberOfNodes() const {
+    return nodes_.size();
+  }
+
+  std::size_t GetNumberOfEdges() const {
+    return edges_.size();
+  }
+
+  std::size_t GetNumberOfBoundaryNodes() const {
+    return boundaries_.size();
+  }
+
+  double GetTotalVolume() const {
+
+    double volume = 0.0;
+
+    for (const auto& entry : nodes_)
+      volume += entry.second.volume;
+
+    return volume;
+  }
+
+  std::array<double, 2> CheckClosure() const {
+
+    constexpr double pi =
+        3.14159265358979323846;
+
+    std::map<unsigned long, Vec2> sums;
+
+    for (const auto& entry : nodes_)
+      sums[entry.first] = {0.0, 0.0};
+
+    for (const auto& entry : edges_) {
+
+      const auto i = entry.first.first;
+      const auto j = entry.first.second;
+      const auto& a = entry.second;
+
+      sums[i][0] += a[0];
+      sums[i][1] += a[1];
+
+      sums[j][0] -= a[0];
+      sums[j][1] -= a[1];
+    }
+
+    for (const auto& entry : boundaries_) {
+
+      const auto id = entry.first.second;
+
+      sums[id][0] += entry.second[0];
+      sums[id][1] += entry.second[1];
+    }
+
+    double errorZ = 0.0;
+    double errorR = 0.0;
+
+    for (const auto& entry : nodes_) {
+
+      const auto id = entry.first;
+      const double expectedR =
+          2.0*pi*entry.second.area2D;
+
+      const double ez = std::abs(sums[id][0]);
+      const double er =
+          std::abs(sums[id][1] - expectedR);
+
+      if (ez > errorZ) errorZ = ez;
+      if (er > errorR) errorR = er;
+    }
+
+    return {errorZ, errorR};
+  }
+};
+========== CURRENT CONFIGURATION ==========
+44:FROZEN_MIXTURE= YES
+49:HISTORY_OUTPUT= ( ITER, RMS_RES, CFL_NUMBER, FLOW_COEFF_SURF )
+55:CFL_NUMBER= 0.5
+56:CFL_ADAPT= NO
+57:CFL_ADAPT_PARAM= ( 0.3, 1.2, 0.0005, 1.0 )
+66:LINEAR_SOLVER_ITER= 50
+82:AXISYMMETRIC= YES
+92:HEAT_SOURCE_POWER= 5000.0
+94:% Amplitude Q0 [W/m^3], used only if HEAT_SOURCE_POWER <= 0
+118:ITER= 1
+120:CONV_STARTITER= 1000
+137:TIME_DISCRE_FLOW= RUNGE-KUTTA_EXPLICIT 
+138:RK_ALPHA_COEFF= ( 0.25, 0.3333, 0.5, 1.0 )

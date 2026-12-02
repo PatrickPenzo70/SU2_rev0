@@ -1,0 +1,436 @@
+========== CHEMISTRY SOURCE ==========
+69:CNumerics::ResidualType<> CSource_NEMO::ComputeChemistry(const CConfig *config) {
+70-
+71-  /*--- Nonequilibrium chemistry ---*/
+72-  vector<su2double> rhos;
+73-  rhos.resize(nSpecies,0.0);
+74-
+75-  /*--- Initialize residual and Jacobian arrays ---*/
+76-  for (auto iVar = 0ul; iVar < nVar; iVar++)
+77-    residual[iVar] = 0.0;
+78-
+79-  if (implicit)
+80-    for (auto iVar = 0ul; iVar < nVar; iVar++)
+81-      for (auto jVar = 0ul; jVar < nVar; jVar++)
+82-        jacobian[iVar][jVar] = 0.0;
+83-
+84-  /*--- Rename for convenience ---*/
+85-  su2double T = V_i[T_INDEX];
+86-  su2double Tve = V_i[TVE_INDEX];
+87-  for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+88-    rhos[iSpecies]=V_i[RHOS_INDEX+iSpecies];
+89-
+90-  /*--- Set mixture state ---*/
+91-  fluidmodel->SetTDStateRhosTTv(rhos, T, Tve);
+92-
+93-  /*---Compute Prodcution/destruction terms ---*/
+94-  const auto& ws = fluidmodel->ComputeNetProductionRates(implicit, V_i, eve_i, Cvve_i,
+95-                                                         dTdU_i, dTvedU_i, jacobian);
+96-
+97-  for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++){
+98-    residual[iSpecies] = ws[iSpecies] * Volume;}
+99-
+100-  if (implicit) {
+101-    for (auto iVar = 0ul; iVar<nVar; iVar++) {
+102-      for (auto jVar = 0ul; jVar<nVar; jVar++) {
+103-        jacobian[iVar][jVar] *= Volume;
+104-      }
+105-    }
+106-  }
+107-
+108-  return ResidualType<>(residual, jacobian, nullptr);
+109-
+110-}
+111-
+112-CNumerics::ResidualType<> CSource_NEMO::ComputeVibRelaxation(const CConfig *config) {
+113-
+114-  /*--- Trans.-rot. & vibrational energy exchange via inelastic collisions ---*/
+115-  // Note: Electronic energy not implemented
+116-  // Note: Landau-Teller formulation
+117-  // Note: Millikan & White relaxation time (requires P in Atm.)
+118-  // Note: Park limiting cross section
+119-  const su2double res_min = -1E6;
+120-  const su2double res_max = 1E6;
+121-
+122-  vector<su2double> rhos;
+123-  rhos.resize(nSpecies,0.0);
+124-
+125-  /*--- Initialize residual and Jacobian arrays ---*/
+126-  for (auto iVar = 0ul; iVar < nVar; iVar++) {
+127-    residual[iVar] = 0.0;
+128-  }
+129-  if (implicit) {
+130-    for (auto iVar = 0ul; iVar < nVar; iVar++)
+131-      for (auto jVar = 0ul; jVar < nVar; jVar++)
+132-        jacobian[iVar][jVar] = 0.0;
+133-  }
+134-
+135-  /*--- Rename for convenience ---*/
+136-  const su2double T = V_i[T_INDEX];
+137-  const su2double Tve = V_i[TVE_INDEX];
+138-  for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+139-    rhos[iSpecies]=V_i[RHOS_INDEX+iSpecies];
+140-
+141-  /*--- Set fluid state ---*/
+142-  fluidmodel->SetTDStateRhosTTv(rhos, T, Tve);
+143-
+144-  /*--- Compute residual and jacobians ---*/
+145-  const su2double VTterm = fluidmodel -> ComputeEveSourceTerm();
+146-  if (implicit) {
+147-    fluidmodel->GetEveSourceTermJacobian(V_i, eve_i, Cvve_i, dTdU_i,
+148-                                         dTvedU_i, jacobian);
+149-  }
+150-
+151-  residual[nSpecies+nDim+1] = VTterm * Volume;
+152-
+153-  if (implicit) {
+154-    for (auto iVar = 0ul; iVar<nVar; iVar++) {
+155-      for (auto jVar = 0ul; jVar<nVar; jVar++) {
+156-        jacobian[iVar][jVar] *= Volume;
+157-      }
+158-    }
+159-  }
+160-
+161-  /*--- Relax/limit vt transfer ---*/
+162-  if (config->GetVTTransferResidualLimiting()) {
+163-    if (residual[nSpecies+nDim+1]>res_max) residual[nSpecies+nDim+1]=res_max;
+164-    if (residual[nSpecies+nDim+1]<res_min) residual[nSpecies+nDim+1]=res_min;
+165-  }
+166-
+167-  return ResidualType<>(residual, jacobian, nullptr);
+168-}
+169-
+170-CNumerics::ResidualType<> CSource_NEMO::ComputeAxisymmetric(const CConfig *config) {
+171-
+172-  /*--- Rename for convenience ---*/
+173-  const auto Ds = Diffusion_Coeff_i;
+174-  const auto GV = PrimVar_Grad_i;
+175-  const su2double ktr = Thermal_Conductivity_i;
+176-  const su2double kve = Thermal_Conductivity_ve_i;
+177-  const su2double rho = V_i[RHO_INDEX];
+178-  const su2double RuSI = UNIVERSAL_GAS_CONSTANT;
+179-  const su2double Ru = 1000.0*RuSI;
+180-  const su2double rhou = U_i[nSpecies];
+181-  const su2double rhov = U_i[nSpecies+1];
+182-  const su2double H = V_i[H_INDEX];
+183-  const su2double rhoEve = U_i[nVar-1];
+184-  const auto& Ms = fluidmodel->GetSpeciesMolarMass();
+========== VIBRATIONAL RELAXATION ==========
+112:CNumerics::ResidualType<> CSource_NEMO::ComputeVibRelaxation(const CConfig *config) {
+113-
+114-  /*--- Trans.-rot. & vibrational energy exchange via inelastic collisions ---*/
+115-  // Note: Electronic energy not implemented
+116-  // Note: Landau-Teller formulation
+117-  // Note: Millikan & White relaxation time (requires P in Atm.)
+118-  // Note: Park limiting cross section
+119-  const su2double res_min = -1E6;
+120-  const su2double res_max = 1E6;
+121-
+122-  vector<su2double> rhos;
+123-  rhos.resize(nSpecies,0.0);
+124-
+125-  /*--- Initialize residual and Jacobian arrays ---*/
+126-  for (auto iVar = 0ul; iVar < nVar; iVar++) {
+127-    residual[iVar] = 0.0;
+128-  }
+129-  if (implicit) {
+130-    for (auto iVar = 0ul; iVar < nVar; iVar++)
+131-      for (auto jVar = 0ul; jVar < nVar; jVar++)
+132-        jacobian[iVar][jVar] = 0.0;
+133-  }
+134-
+135-  /*--- Rename for convenience ---*/
+136-  const su2double T = V_i[T_INDEX];
+137-  const su2double Tve = V_i[TVE_INDEX];
+138-  for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+139-    rhos[iSpecies]=V_i[RHOS_INDEX+iSpecies];
+140-
+141-  /*--- Set fluid state ---*/
+142-  fluidmodel->SetTDStateRhosTTv(rhos, T, Tve);
+143-
+144-  /*--- Compute residual and jacobians ---*/
+145-  const su2double VTterm = fluidmodel -> ComputeEveSourceTerm();
+146-  if (implicit) {
+147-    fluidmodel->GetEveSourceTermJacobian(V_i, eve_i, Cvve_i, dTdU_i,
+148-                                         dTvedU_i, jacobian);
+149-  }
+150-
+151-  residual[nSpecies+nDim+1] = VTterm * Volume;
+152-
+153-  if (implicit) {
+154-    for (auto iVar = 0ul; iVar<nVar; iVar++) {
+155-      for (auto jVar = 0ul; jVar<nVar; jVar++) {
+156-        jacobian[iVar][jVar] *= Volume;
+157-      }
+158-    }
+159-  }
+160-
+161-  /*--- Relax/limit vt transfer ---*/
+162-  if (config->GetVTTransferResidualLimiting()) {
+163-    if (residual[nSpecies+nDim+1]>res_max) residual[nSpecies+nDim+1]=res_max;
+164-    if (residual[nSpecies+nDim+1]<res_min) residual[nSpecies+nDim+1]=res_min;
+165-  }
+166-
+167-  return ResidualType<>(residual, jacobian, nullptr);
+168-}
+169-
+170-CNumerics::ResidualType<> CSource_NEMO::ComputeAxisymmetric(const CConfig *config) {
+171-
+172-  /*--- Rename for convenience ---*/
+173-  const auto Ds = Diffusion_Coeff_i;
+174-  const auto GV = PrimVar_Grad_i;
+175-  const su2double ktr = Thermal_Conductivity_i;
+176-  const su2double kve = Thermal_Conductivity_ve_i;
+177-  const su2double rho = V_i[RHO_INDEX];
+178-  const su2double RuSI = UNIVERSAL_GAS_CONSTANT;
+179-  const su2double Ru = 1000.0*RuSI;
+180-  const su2double rhou = U_i[nSpecies];
+181-  const su2double rhov = U_i[nSpecies+1];
+182-  const su2double H = V_i[H_INDEX];
+183-  const su2double rhoEve = U_i[nVar-1];
+184-  const auto& Ms = fluidmodel->GetSpeciesMolarMass();
+185-  const auto& hs = fluidmodel->ComputeSpeciesEnthalpy(V_i[T_INDEX], V_i[TVE_INDEX], eve_i );
+186-
+187-  const bool viscous = config->GetViscous();
+188-  const bool rans = (config->GetKind_Turb_Model() != TURB_MODEL::NONE);
+189-
+190-  /*--- Initialize residual and Jacobian arrays ---*/
+191-  for (auto iVar = 0ul; iVar < nVar; iVar++) residual[iVar] = 0.0;
+192-
+193-  /*--- Calculate inverse of y coordinate ---*/
+194-  su2double yinv = 0.0;
+195-  if (Coord_i[1]!= 0.0) yinv = 1.0/Coord_i[1];
+196-  else yinv = 0.0;
+197-
+198-  /*--- Rename mass flux for convenience ---*/
+199-  for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+200-    Y[iSpecies] = V_i[RHOS_INDEX+iSpecies] / rho;
+201-
+202-  /*--- Compute residual for inviscid axisym flow---*/
+203-  for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+204-    residual[iSpecies] = yinv*rhov*Y[iSpecies]*Volume;
+205-  residual[nSpecies]   = yinv*rhov*rhou/rho*Volume;
+206-  residual[nSpecies+1] = yinv*rhov*rhov/rho*Volume;
+207-  residual[nSpecies+2] = yinv*rhov*H*Volume;
+208-  residual[nSpecies+3] = yinv*rhov*rhoEve/rho*Volume;
+209-
+210-  /*---Compute Jacobian for inviscid axisym flow ---*/
+211-  if (implicit) {
+212-
+213-    /*--- Initialize matrices ---*/
+214-    for (auto iVar = 0ul; iVar < nVar; iVar++)
+215-      for (auto jVar = 0ul; jVar < nVar; jVar++)
+216-        jacobian[iVar][jVar] = 0.0;
+217-
+218-    for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+219-      for (auto jSpecies = 0ul; jSpecies < nSpecies; jSpecies++)
+220-        dYdr[iSpecies][jSpecies] = 0.0;
+221-
+222-    /*--- Calculate additional quantities ---*/
+223-    for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++) {
+224-      for (auto jSpecies = 0ul; jSpecies < nSpecies; jSpecies++) {
+225-        dYdr[iSpecies][jSpecies] += -1/rho*Y[iSpecies];
+226-      }
+227-      dYdr[iSpecies][iSpecies] += 1/rho;
+========== MUTATION++ CHEMISTRY ==========
+470:vector<su2double>& CMutationTCLib::ComputeNetProductionRates(bool implicit, const su2double *V, const su2double* eve,
+471-                                               const su2double* cvve, const su2double* dTdU, const su2double* dTvedU,
+472-                                               su2double **val_jacobian){
+473-
+474-  mix->netProductionRates(ws.data());
+475-
+476-  return ws;
+477-}
+478-
+479-su2double CMutationTCLib::ComputeEveSourceTerm(){
+480-
+481-  mix->energyTransferSource(omega_vec.data());
+482-
+483-  omega = omega_vec[0];
+484-
+485-  return omega;
+486-}
+487-
+488-vector<su2double>& CMutationTCLib::ComputeSpeciesEnthalpy(su2double val_T, su2double val_Tve, su2double *val_eves){
+489-
+490-  mix->getEnthalpiesMass(hs.data());
+491-
+492-  return hs;
+493-}
+494-
+495-vector<su2double>& CMutationTCLib::GetDiffusionCoeff(){
+496-
+497-  mix->averageDiffusionCoeffs(DiffusionCoeff.data());
+498-
+499-  return DiffusionCoeff;
+500-}
+501-
+502-su2double CMutationTCLib::GetViscosity(){
+503-
+504-  Mu = mix->viscosity();
+505-
+506-  return Mu;
+507-}
+508-
+509-vector<su2double>& CMutationTCLib::GetThermalConductivities(){
+510-
+511-  mix->frozenThermalConductivityVector(ThermalConductivities.data());
+512-
+513-  return ThermalConductivities;
+514-}
+515-
+516-
+517-/*--- REV23C: reconstruct primitive variables from Ustar ---*/
+518-
+519-bool CMutationTCLib::ReconstructMSWState_REV23C(
+520-    const su2double* U,
+521-    su2double* V) {
+522-
+523-  // Restrict this implementation to neutral mixtures.
+524-  if (ionization || nEl != 0)
+525-    return false;
+526-
+527-  const unsigned short IT   = nSpecies;
+528-  const unsigned short ITV  = nSpecies + 1;
+529-  const unsigned short IV   = nSpecies + 2;
+530-  const unsigned short IP   = nSpecies + nDim + 2;
+531-  const unsigned short IRHO = IP + 1;
+532-  const unsigned short IH   = IP + 2;
+533-  const unsigned short IA   = IP + 3;
+534-  const unsigned short ICVT = IP + 4;
+535-  const unsigned short ICVV = IP + 5;
+536-
+537-  const unsigned short IE   = nSpecies + nDim;
+538-  const unsigned short IEV  = IE + 1;
+539-
+540-  vector<su2double> local_rhos(nSpecies, 0.0);
+541-
+542-  su2double rho = 0.0;
+543-
+544-  for (unsigned short s = 0; s < nSpecies; ++s) {
+545-
+546-    if (!std::isfinite(U[s]) || U[s] < 0.0)
+547-      SU2_MPI::Error(
+548-          "REV23C: invalid species density",
+549-          CURRENT_FUNCTION);
+550-
+551-    local_rhos[s] = U[s];
+552-    V[s] = U[s];
+553-    rho += U[s];
+554-  }
+555-
+========== MUTATION++ ENERGY TRANSFER ==========
+479:su2double CMutationTCLib::ComputeEveSourceTerm(){
+480-
+481-  mix->energyTransferSource(omega_vec.data());
+482-
+483-  omega = omega_vec[0];
+484-
+485-  return omega;
+486-}
+487-
+488-vector<su2double>& CMutationTCLib::ComputeSpeciesEnthalpy(su2double val_T, su2double val_Tve, su2double *val_eves){
+489-
+490-  mix->getEnthalpiesMass(hs.data());
+491-
+492-  return hs;
+493-}
+494-
+495-vector<su2double>& CMutationTCLib::GetDiffusionCoeff(){
+496-
+497-  mix->averageDiffusionCoeffs(DiffusionCoeff.data());
+498-
+499-  return DiffusionCoeff;
+500-}
+501-
+502-su2double CMutationTCLib::GetViscosity(){
+503-
+504-  Mu = mix->viscosity();
+505-
+506-  return Mu;
+507-}
+508-
+509-vector<su2double>& CMutationTCLib::GetThermalConductivities(){
+510-
+511-  mix->frozenThermalConductivityVector(ThermalConductivities.data());
+512-
+513-  return ThermalConductivities;
+514-}
+515-
+516-
+517-/*--- REV23C: reconstruct primitive variables from Ustar ---*/
+518-
+519-bool CMutationTCLib::ReconstructMSWState_REV23C(
+520-    const su2double* U,
+521-    su2double* V) {
+522-
+523-  // Restrict this implementation to neutral mixtures.
+524-  if (ionization || nEl != 0)
+525-    return false;
+526-
+527-  const unsigned short IT   = nSpecies;
+528-  const unsigned short ITV  = nSpecies + 1;
+529-  const unsigned short IV   = nSpecies + 2;
+530-  const unsigned short IP   = nSpecies + nDim + 2;
+531-  const unsigned short IRHO = IP + 1;
+532-  const unsigned short IH   = IP + 2;
+533-  const unsigned short IA   = IP + 3;
+534-  const unsigned short ICVT = IP + 4;
+535-  const unsigned short ICVV = IP + 5;
+536-
+537-  const unsigned short IE   = nSpecies + nDim;
+538-  const unsigned short IEV  = IE + 1;
+539-
+540-  vector<su2double> local_rhos(nSpecies, 0.0);
+541-
+542-  su2double rho = 0.0;
+543-
+544-  for (unsigned short s = 0; s < nSpecies; ++s) {
+545-
+546-    if (!std::isfinite(U[s]) || U[s] < 0.0)
+547-      SU2_MPI::Error(
+548-          "REV23C: invalid species density",
+549-          CURRENT_FUNCTION);
+550-
+551-    local_rhos[s] = U[s];
+552-    V[s] = U[s];
+553-    rho += U[s];
+554-  }
+555-
+556-  if (!(rho > 0.0) || !std::isfinite(rho))
+557-    SU2_MPI::Error(
+558-        "REV23C: invalid mixture density",
+559-        CURRENT_FUNCTION);
+560-
+561-  V[IRHO] = rho;
+562-
+563-  su2double vel2 = 0.0;
+564-
+565-  for (unsigned short d = 0; d < nDim; ++d) {
+566-
+567-    V[IV+d] = U[nSpecies+d]/rho;
+568-
+569-    vel2 += V[IV+d]*V[IV+d];
+570-  }
+571-
+572-  const su2double rhoEvel = 0.5*rho*vel2;
+573-
+574-  const su2double Tv_old = V[ITV];
+575-
+576-  // Recover both temperatures from conservative energies.
+577-
+578-  const auto& temp = ComputeTemperatures(
+579-      local_rhos,
+========== MUTATION++ FUNCTION LOCATIONS ==========
+470:vector<su2double>& CMutationTCLib::ComputeNetProductionRates(bool implicit, const su2double *V, const su2double* eve,
+474:  mix->netProductionRates(ws.data());
+479:su2double CMutationTCLib::ComputeEveSourceTerm(){
+481:  mix->energyTransferSource(omega_vec.data());
+========== CURRENT CONFIGURATION ==========
+26:FLUID_MODEL= MUTATIONPP
+27:GAS_MODEL= ArH2_87_13
+33:GAS_COMPOSITION= ( 0.990008320946, 0.009991679053, 1.0E-12 )
+42:INLET_GAS_COMPOSITION= ( 0.990008320946, 0.009991679053, 1.0E-12 )
+44:FROZEN_MIXTURE= YES
+92:HEAT_SOURCE_POWER= 5000.0
+94:% Amplitude Q0 [W/m^3], used only if HEAT_SOURCE_POWER <= 0

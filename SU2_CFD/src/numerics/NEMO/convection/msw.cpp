@@ -1,3 +1,4 @@
+#include <iostream>
 /*!
  * \file msw.cpp
  * \brief Implementations of the modified Steger-Warming scheme.
@@ -162,14 +163,65 @@ CNumerics::ResidualType<> CUpwMSW_NEMO::ComputeResidual(const CConfig *config) {
     Vst_i[iVar] = onemw*V_i[iVar] + w*V_j[iVar];
     Vst_j[iVar] = onemw*V_j[iVar] + w*V_i[iVar];
   }
-  const su2double ProjVelst_i = onemw*ProjVelocity_i + w*ProjVelocity_j;
-  const su2double ProjVelst_j = onemw*ProjVelocity_j + w*ProjVelocity_i;
+  su2double ProjVelst_i = onemw*ProjVelocity_i + w*ProjVelocity_j;
+  su2double ProjVelst_j = onemw*ProjVelocity_j + w*ProjVelocity_i;
 
-  const auto& eves_st_i = fluidmodel->ComputeSpeciesEve(Vst_i[TVE_INDEX]);
-  const auto& eves_st_j = fluidmodel->ComputeSpeciesEve(Vst_j[TVE_INDEX]);
 
-  fluidmodel->ComputedPdU(Vst_i, eves_st_i, dPdUst_i);
-  fluidmodel->ComputedPdU(Vst_j, eves_st_j, dPdUst_j);
+  /*--- REV20C: Mutation++ pressure derivatives ---*/
+
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+
+  if (auto* mpp = dynamic_cast<CMutationTCLib*>(fluidmodel)) {
+
+    /*--- REV21A: one independent validation ---*/
+
+    static bool rev21a_done = false;
+
+    if (!rev21a_done) {
+      rev21a_done = true;
+      mpp->ValidatePressureDerivatives_REV21A(config);
+    }
+
+    /*--- REV23C: consistent intermediate states ---*/
+
+    const bool reconstructed_i =
+        mpp->ReconstructMSWState_REV23C(Ust_i, Vst_i);
+
+    const bool reconstructed_j =
+        mpp->ReconstructMSWState_REV23C(Ust_j, Vst_j);
+
+    if (reconstructed_i && reconstructed_j) {
+
+      ProjVelst_i = 0.0;
+      ProjVelst_j = 0.0;
+
+      for (unsigned short d = 0; d < nDim; ++d) {
+
+        ProjVelst_i +=
+            Vst_i[VEL_INDEX+d]*UnitNormal[d];
+
+        ProjVelst_j +=
+            Vst_j[VEL_INDEX+d]*UnitNormal[d];
+      }
+    }
+
+    mpp->ComputedPdU_MPP_Neutral(Vst_i, dPdUst_i);
+    mpp->ComputedPdU_MPP_Neutral(Vst_j, dPdUst_j);
+
+  } else
+
+#endif
+  {
+    const auto eves_st_i =
+        fluidmodel->ComputeSpeciesEve(Vst_i[TVE_INDEX]);
+
+    const auto eves_st_j =
+        fluidmodel->ComputeSpeciesEve(Vst_j[TVE_INDEX]);
+
+    fluidmodel->ComputedPdU(Vst_i, eves_st_i, dPdUst_i);
+    fluidmodel->ComputedPdU(Vst_j, eves_st_j, dPdUst_j);
+  }
+
 
   /*--- Flow eigenvalues at i (Lambda+) ---*/
   for (auto iVar = 0; iVar < nSpecies+nDim-1; iVar++)
@@ -191,6 +243,178 @@ CNumerics::ResidualType<> CUpwMSW_NEMO::ComputeResidual(const CConfig *config) {
   CreateBasis(UnitNormal,l,m);
   GetPMatrix(Ust_i, Vst_i, dPdUst_i, UnitNormal, l, m, P_Tensor);
   GetPMatrix_inv(Ust_i, Vst_i, dPdUst_i, UnitNormal, l, m, invP_Tensor);
+
+  /*--- REV20A_MSW_CHECK: diagnostic only ---*/
+  {
+    static unsigned long rev20a_calls = 0;
+    ++rev20a_calls;
+
+    if (rev20a_calls <= 5 ||
+        rev20a_calls % 1000000 == 0) {
+
+      su2double errP = 0.0;
+
+      for (unsigned long k = 0; k < nVar; ++k) {
+        for (unsigned long l = 0; l < nVar; ++l) {
+
+          su2double product = 0.0;
+
+          for (unsigned long m = 0; m < nVar; ++m)
+            product += P_Tensor[k][m] *
+                       invP_Tensor[m][l];
+
+          const su2double target =
+              (k == l) ? 1.0 : 0.0;
+
+          const su2double error =
+              fabs(product - target);
+
+          if (error > errP) errP = error;
+        }
+      }
+
+      const su2double rho = Vst_i[RHO_INDEX];
+      const su2double a = Vst_i[A_INDEX];
+      const su2double H = Vst_i[H_INDEX];
+
+      const su2double kappa =
+          dPdUst_i[nSpecies+nDim];
+
+      const su2double beta =
+          dPdUst_i[nSpecies+nDim+1];
+
+      const su2double eve =
+          Ust_i[nSpecies+nDim+1]/rho;
+
+      su2double sumYchi = 0.0;
+      su2double vel2 = 0.0;
+
+      for (unsigned long k = 0; k < nSpecies; ++k)
+        sumYchi += Vst_i[RHOS_INDEX+k]/rho *
+                   dPdUst_i[k];
+
+      for (unsigned long k = 0; k < nDim; ++k)
+        vel2 += Vst_i[VEL_INDEX+k] *
+                Vst_i[VEL_INDEX+k];
+
+      const su2double achar2 =
+          sumYchi + kappa*(H-vel2) + beta*eve;
+
+      const su2double errChar =
+          (achar2-a*a)/(a*a);
+
+      /*--- REV22A: dimensionless matrix consistency ---*/
+
+      su2double errPscaled = 0.0;
+
+      unsigned long worstRow = 0;
+      unsigned long worstCol = 0;
+
+      auto scaleU = [&](unsigned long k) -> su2double {
+
+        if (k < nSpecies)
+          return rho;
+
+        if (k < nSpecies+nDim)
+          return rho*a;
+
+        return rho*a*a;
+      };
+
+      for (unsigned long k = 0; k < nVar; ++k) {
+        for (unsigned long q = 0; q < nVar; ++q) {
+
+          su2double product = 0.0;
+
+          for (unsigned long m = 0; m < nVar; ++m)
+            product += P_Tensor[k][m] *
+                       invP_Tensor[m][q];
+
+          const su2double target =
+              (k == q) ? 1.0 : 0.0;
+
+          const su2double scaledError =
+              fabs(product-target) *
+              scaleU(q)/scaleU(k);
+
+          if (scaledError > errPscaled) {
+            errPscaled = scaledError;
+            worstRow = k;
+            worstCol = q;
+          }
+        }
+      }
+
+      /*--- REV22A: conservative/primitive consistency ---*/
+
+      su2double rhoU = 0.0;
+
+      for (unsigned long s = 0; s < nSpecies; ++s)
+        rhoU += Ust_i[s];
+
+      const su2double errRho =
+          fabs(rhoU-rho)/rho;
+
+      su2double errMomentum = 0.0;
+
+      for (unsigned long d = 0; d < nDim; ++d) {
+
+        const su2double momentumU =
+            Ust_i[nSpecies+d];
+
+        const su2double momentumV =
+            rho*Vst_i[VEL_INDEX+d];
+
+        const su2double error =
+            fabs(momentumU-momentumV)/(rho*a);
+
+        if (error > errMomentum)
+          errMomentum = error;
+      }
+
+      const su2double enthalpyU =
+          (Ust_i[nSpecies+nDim] +
+           Vst_i[P_INDEX])/rho;
+
+      const su2double errH =
+          fabs(enthalpyU-H)/(a*a);
+
+      std::cout
+          << "[REV22A_CONSISTENCY]"
+          << " Call=" << rev20a_calls
+          << " ErrorP_raw=" << errP
+          << " ErrorP_scaled=" << errPscaled
+          << " WorstRow=" << worstRow
+          << " WorstCol=" << worstCol
+          << " ErrorChar=" << errChar
+          << " ErrorRho=" << errRho
+          << " ErrorMomentum=" << errMomentum
+          << " ErrorH=" << errH
+          << " H_U=" << enthalpyU
+          << " H_V=" << H
+          << std::endl;
+
+
+      std::cout
+          << "[REV20A_MSW_CHECK]"
+          << " Call=" << rev20a_calls
+          << " T=" << Vst_i[TVE_INDEX-1]
+          << " Tve=" << Vst_i[TVE_INDEX]
+          << " rho=" << rho
+          << " p=" << Vst_i[P_INDEX]
+          << " H=" << H
+          << " a2=" << a*a
+          << " achar2=" << achar2
+          << " kappa=" << kappa
+          << " beta=" << beta
+          << " rhoCvve=" << Vst_i[nSpecies+nDim+7]
+          << " ErrorP=" << errP
+          << " ErrorChar=" << errChar
+          << std::endl;
+    }
+  }
+
+
 
   /*--- Projected flux (f+) at i ---*/
   su2double Proj_ModJac_Tensor_i;

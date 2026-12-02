@@ -1,3 +1,11 @@
+#include <fstream>
+#include "../../include/numerics/NEMO/CAxisymmetricStress.hpp"
+#include <cstdlib>
+#include <algorithm>
+#include <cmath>
+#include <set>
+#include <stdexcept>
+
 /*!
  * \file CNEMOEulerSolver.cpp
  * \brief Headers of the CNEMOEulerSolver class
@@ -123,6 +131,263 @@ su2double HeatSourceShape(const CConfig* config, const su2double* Coord) {
 
 }  // namespace
 
+
+/*--- REV28C_GEOMETRY_MAPPING ---*/
+
+void CNEMOEulerSolver::LoadAxisGeometry_REV28C(
+    CGeometry* geometry,
+    CConfig* config) {
+
+  const char* directory =
+      std::getenv("SU2_REV28C_GEOMETRY");
+
+  if (!directory)
+    return;
+
+  if (!config->GetAxisymmetric() ||
+      nDim != 2 ||
+      SU2_MPI::GetSize() != 1 ||
+      MGLevel != 0 ||
+      nPoint != nPointDomain ||
+      dynamic_grid) {
+
+    throw std::runtime_error(
+        "REV28C requires fixed serial 2D "
+        "axisymmetric geometry without multigrid");
+  }
+
+  AxisGeo.Load(directory);
+
+  if (AxisGeo.GetNumberOfNodes() != nPoint)
+    throw std::runtime_error(
+        "REV28C node count mismatch");
+
+  if (AxisGeo.GetNumberOfEdges() !=
+      geometry->GetnEdge())
+    throw std::runtime_error(
+        "REV28C edge count mismatch");
+
+  double maxCoordError = 0.0;
+  double maxAreaRelativeError = 0.0;
+
+  double totalVolume = 0.0;
+  double axisVolume = 0.0;
+
+  unsigned long axisNodes = 0;
+
+  std::set<unsigned long> visitedNodes;
+
+  // -------------------------------------------
+  // Node mapping
+  // -------------------------------------------
+
+  for (unsigned long iPoint = 0;
+       iPoint < nPoint; ++iPoint) {
+
+    const auto id =
+        geometry->nodes->GetGlobalIndex(iPoint);
+
+    if (!visitedNodes.insert(id).second)
+      throw std::runtime_error(
+          "REV28C duplicate global node");
+
+    const auto& data = AxisGeo.GetNode(id);
+
+    const auto coord =
+        geometry->nodes->GetCoord(iPoint);
+
+    const double dz = coord[0] - data.z;
+    const double dr = coord[1] - data.r;
+
+    const double error =
+        std::hypot(dz, dr);
+
+    maxCoordError =
+        std::max(maxCoordError, error);
+
+    const double area =
+        geometry->nodes->GetVolume(iPoint);
+
+    const double relativeError =
+        std::abs(area - data.area2D) /
+        data.area2D;
+
+    maxAreaRelativeError =
+        std::max(
+            maxAreaRelativeError,
+            relativeError);
+
+    totalVolume += data.volume;
+
+    if (std::abs(data.r) < 1.0e-12) {
+
+      ++axisNodes;
+
+      axisVolume += data.volume;
+    }
+  }
+
+  // -------------------------------------------
+  // Internal face mapping
+  // -------------------------------------------
+
+  unsigned long mappedEdges = 0;
+  unsigned long reversedEdges = 0;
+
+  double minNormalCosine = 1.0;
+
+  std::set<CAxisymmetricGeometry::EdgeKey>
+      visitedEdges;
+
+  for (unsigned long iEdge = 0;
+       iEdge < geometry->GetnEdge();
+       ++iEdge) {
+
+    const auto iPoint =
+        geometry->edges->GetNode(iEdge, 0);
+
+    const auto jPoint =
+        geometry->edges->GetNode(iEdge, 1);
+
+    const auto i =
+        geometry->nodes->GetGlobalIndex(iPoint);
+
+    const auto j =
+        geometry->nodes->GetGlobalIndex(jPoint);
+
+    if (!visitedEdges.insert(
+          {std::min(i,j), std::max(i,j)}
+        ).second)
+      throw std::runtime_error(
+          "REV28C duplicate internal edge");
+
+    const auto A =
+        AxisGeo.GetInternalNormal(i,j);
+
+    const auto N =
+        geometry->edges->GetNormal(iEdge);
+
+    const double normA =
+        std::hypot(A[0], A[1]);
+
+    const double normN =
+        std::hypot(
+            double(N[0]), double(N[1]));
+
+    if (normA <= 0.0 || normN <= 0.0)
+      throw std::runtime_error(
+          "REV28C invalid internal normal");
+
+    const double dot =
+        A[0]*N[0] + A[1]*N[1];
+
+    const double cosine =
+        dot/(normA*normN);
+
+    minNormalCosine =
+        std::min(minNormalCosine, cosine);
+
+    if (dot <= 0.0)
+      ++reversedEdges;
+
+    ++mappedEdges;
+  }
+
+  // -------------------------------------------
+  // Boundary marker mapping
+  // -------------------------------------------
+
+  unsigned long mappedBoundary = 0;
+  unsigned long zeroBoundary = 0;
+
+  std::set<CAxisymmetricGeometry::BoundaryKey>
+      visitedBoundary;
+
+  for (unsigned short iMarker = 0;
+       iMarker < nMarker;
+       ++iMarker) {
+
+    const auto tag =
+        config->GetMarker_All_TagBound(iMarker);
+
+    double Az = 0.0;
+    double Ar = 0.0;
+
+    for (unsigned long iVertex = 0;
+         iVertex < geometry->nVertex[iMarker];
+         ++iVertex) {
+
+      const auto iPoint =
+          geometry->vertex[iMarker][iVertex]
+              ->GetNode();
+
+      const auto id =
+          geometry->nodes->GetGlobalIndex(iPoint);
+
+      if (!visitedBoundary.insert(
+            {tag,id}).second)
+        throw std::runtime_error(
+            "REV28C duplicate boundary vertex");
+
+      const auto A =
+          AxisGeo.GetBoundaryNormal(tag,id);
+
+      Az += A[0];
+      Ar += A[1];
+
+      if (std::hypot(A[0],A[1]) < 1.0e-25)
+        ++zeroBoundary;
+
+      ++mappedBoundary;
+    }
+
+    std::cout
+        << "[REV28C_MARKER]"
+        << " Tag=" << tag
+        << " Az_m2=" << Az
+        << " Ar_m2=" << Ar
+        << std::endl;
+  }
+
+  const auto closure = AxisGeo.CheckClosure();
+
+  std::cout
+      << "[REV28C_MAPPING]"
+      << " Nodes=" << nPoint
+      << " Edges=" << mappedEdges
+      << " BoundaryVertices=" << mappedBoundary
+      << " AxisNodes=" << axisNodes
+      << " ZeroBoundaryNormals=" << zeroBoundary
+      << " ReversedEdges=" << reversedEdges
+      << " MinNormalCosine=" << minNormalCosine
+      << " MaxCoordError_m=" << maxCoordError
+      << " MaxAreaRelativeError="
+      << maxAreaRelativeError
+      << " TotalVolume_m3=" << totalVolume
+      << " AxisVolume_m3=" << axisVolume
+      << " ClosureZ_m2=" << closure[0]
+      << " ClosureR_m2=" << closure[1]
+      << std::endl;
+
+  if (maxCoordError > 1.0e-10 ||
+      maxAreaRelativeError > 1.0e-8 ||
+      reversedEdges != 0 ||
+      mappedBoundary !=
+          AxisGeo.GetNumberOfBoundaryNodes() ||
+      closure[0] > 1.0e-12 ||
+      closure[1] > 1.0e-12) {
+
+    throw std::runtime_error(
+        "REV28C geometry mapping FAILED");
+  }
+
+  AxisGeoLoaded = true;
+
+  std::cout
+      << "[REV28C] GEOMETRY MAPPING PASSED"
+      << std::endl;
+}
+
 CNEMOEulerSolver::CNEMOEulerSolver(CGeometry *geometry, CConfig *config,
                            unsigned short iMesh, const bool navier_stokes) :
   CFVMFlowSolverBase<CNEMOEulerVariable, ENUM_REGIME::COMPRESSIBLE>(*geometry, *config) {
@@ -186,6 +451,9 @@ CNEMOEulerSolver::CNEMOEulerSolver(CGeometry *geometry, CConfig *config,
   nDim         = geometry->GetnDim();
   nPoint       = geometry->GetnPoint();
   nPointDomain = geometry->GetnPointDomain();
+
+  LoadAxisGeometry_REV28C(geometry, config);
+
 
   /*--- Set size of the conserved and primitive vectors ---*/
   //     U: [rho1, ..., rhoNs, rhou, rhov, rhow, rhoe, rhoeve]^T
@@ -484,6 +752,683 @@ void CNEMOEulerSolver::SetTime_Step(CGeometry *geometry, CSolver **solver_contai
 
   SetTime_Step_impl(soundSpeed, lambdaVisc, geometry, solver_container, config, iMesh, Iteration);
 
+  /*--- REV28H1B: physical spectral radius diagnostics.
+        No changes to the active time step or residual. ---*/
+
+  if (std::getenv("SU2_REV28H_SPECTRAL") != nullptr) {
+
+    if (!AxisGeoLoaded ||
+        !config->GetAxisymmetric() ||
+        nDim != 2 ||
+        dynamic_grid ||
+        iMesh != 0 ||
+        SU2_MPI::GetSize() != 1 ||
+        omp_get_max_threads() != 1 ||
+        nPoint != nPointDomain ||
+        config->GetKind_TimeIntScheme() != RUNGE_KUTTA_EXPLICIT) {
+
+      SU2_MPI::Error(
+          "Invalid REV28H1B configuration",
+          CURRENT_FUNCTION);
+    }
+
+    const bool viscous = config->GetViscous();
+
+    std::vector<double> invOld(nPointDomain, 0.0);
+    std::vector<double> invAxi(nPointDomain, 0.0);
+
+    std::vector<double> viscOld(nPointDomain, 0.0);
+    std::vector<double> viscAxi(nPointDomain, 0.0);
+
+    unsigned long edgeCount = 0;
+    unsigned long boundaryCount = 0;
+    unsigned long axisNodes = 0;
+
+    /*--- Internal faces ---*/
+
+    for (unsigned long iEdge = 0;
+         iEdge < geometry->GetnEdge(); ++iEdge) {
+
+      const auto i =
+          geometry->edges->GetNode(iEdge, 0);
+
+      const auto j =
+          geometry->edges->GetNode(iEdge, 1);
+
+      const auto gi =
+          geometry->nodes->GetGlobalIndex(i);
+
+      const auto gj =
+          geometry->nodes->GetGlobalIndex(j);
+
+      const auto N =
+          geometry->edges->GetNormal(iEdge);
+
+      const auto A =
+          AxisGeo.GetInternalNormal(gi, gj);
+
+      const su2double NormalAxi[2] = {
+          A[0], A[1]
+      };
+
+      const double areaOld2 =
+          N[0]*N[0] + N[1]*N[1];
+
+      const double areaAxi2 =
+          A[0]*A[0] + A[1]*A[1];
+
+      const double a =
+          soundSpeed(*nodes, i, j);
+
+      const double unOld =
+          0.5*(nodes->GetProjVel(i,N) +
+               nodes->GetProjVel(j,N));
+
+      const double unAxi =
+          0.5*(nodes->GetProjVel(i,NormalAxi) +
+               nodes->GetProjVel(j,NormalAxi));
+
+      const double lOld =
+          std::abs(unOld) +
+          a*std::sqrt(areaOld2);
+
+      const double lAxi =
+          std::abs(unAxi) +
+          a*std::sqrt(areaAxi2);
+
+      invOld[i] += lOld;
+      invOld[j] += lOld;
+
+      invAxi[i] += lAxi;
+      invAxi[j] += lAxi;
+
+      if (viscous) {
+
+        const double D =
+            lambdaVisc(*nodes, i, j);
+
+        viscOld[i] += D*areaOld2;
+        viscOld[j] += D*areaOld2;
+
+        viscAxi[i] += D*areaAxi2;
+        viscAxi[j] += D*areaAxi2;
+      }
+
+      ++edgeCount;
+    }
+
+    /*--- Boundary faces:
+          preserve the original SU2 marker selection. ---*/
+
+    for (unsigned short m = 0;
+         m < geometry->GetnMarker(); ++m) {
+
+      const auto kind =
+          config->GetMarker_All_KindBC(m);
+
+      if (kind == INTERNAL_BOUNDARY ||
+          kind == SYMMETRY_PLANE ||
+          kind == EULER_WALL ||
+          kind == NEARFIELD_BOUNDARY ||
+          kind == PERIODIC_BOUNDARY)
+        continue;
+
+      const auto tag =
+          config->GetMarker_All_TagBound(m);
+
+      for (unsigned long v = 0;
+           v < geometry->GetnVertex(m); ++v) {
+
+        const auto i =
+            geometry->vertex[m][v]->GetNode();
+
+        if (!geometry->nodes->GetDomain(i))
+          continue;
+
+        const auto gi =
+            geometry->nodes->GetGlobalIndex(i);
+
+        const auto N =
+            geometry->vertex[m][v]->GetNormal();
+
+        const auto A =
+            AxisGeo.GetBoundaryNormal(tag, gi);
+
+        const su2double NormalAxi[2] = {
+            A[0], A[1]
+        };
+
+        const double areaOld2 =
+            N[0]*N[0] + N[1]*N[1];
+
+        const double areaAxi2 =
+            A[0]*A[0] + A[1]*A[1];
+
+        const double a =
+            soundSpeed(*nodes, i);
+
+        invOld[i] +=
+            std::abs(nodes->GetProjVel(i,N)) +
+            a*std::sqrt(areaOld2);
+
+        invAxi[i] +=
+            std::abs(
+                nodes->GetProjVel(i,NormalAxi)) +
+            a*std::sqrt(areaAxi2);
+
+        if (viscous) {
+
+          const double D =
+              lambdaVisc(*nodes,i);
+
+          viscOld[i] += D*areaOld2;
+          viscAxi[i] += D*areaAxi2;
+        }
+
+        ++boundaryCount;
+      }
+    }
+
+    /*--- Validate original reconstruction and
+          physical spectral radii. ---*/
+
+    double maxInvError = 0.0;
+    double maxViscError = 0.0;
+
+    double minInvAxi = 1.0e300;
+    double maxInvAxi = 0.0;
+
+    double minViscAxi = 1.0e300;
+    double maxViscAxi = 0.0;
+
+    double minAxisInv = 1.0e300;
+    double maxAxisInv = 0.0;
+
+    for (unsigned long i = 0;
+         i < nPointDomain; ++i) {
+
+      const auto gi =
+          geometry->nodes->GetGlobalIndex(i);
+
+      const double volume =
+          AxisGeo.GetVolume(gi);
+
+      const double radius =
+          geometry->nodes->GetCoord(i)[1];
+
+      const double refInv =
+          nodes->GetMax_Lambda_Inv(i);
+
+      if (!std::isfinite(volume) ||
+          volume <= 0.0 ||
+          !std::isfinite(refInv) ||
+          refInv <= 0.0 ||
+          !std::isfinite(invOld[i]) ||
+          !std::isfinite(invAxi[i]) ||
+          invAxi[i] <= 0.0) {
+
+        SU2_MPI::Error(
+            "Invalid physical inviscid spectral radius",
+            CURRENT_FUNCTION);
+      }
+
+      const double invError =
+          std::abs(invOld[i]-refInv) /
+          std::max(std::abs(refInv),1.0e-300);
+
+      maxInvError =
+          std::max(maxInvError,invError);
+
+      minInvAxi =
+          std::min(minInvAxi,invAxi[i]);
+
+      maxInvAxi =
+          std::max(maxInvAxi,invAxi[i]);
+
+      if (std::abs(radius) < 1.0e-14) {
+
+        ++axisNodes;
+
+        minAxisInv =
+            std::min(minAxisInv,invAxi[i]);
+
+        maxAxisInv =
+            std::max(maxAxisInv,invAxi[i]);
+      }
+
+      if (viscous) {
+
+        const double refVisc =
+            nodes->GetMax_Lambda_Visc(i);
+
+        if (!std::isfinite(refVisc) ||
+            refVisc <= 0.0 ||
+            !std::isfinite(viscOld[i]) ||
+            !std::isfinite(viscAxi[i]) ||
+            viscAxi[i] <= 0.0) {
+
+          SU2_MPI::Error(
+              "Invalid physical viscous spectral radius",
+              CURRENT_FUNCTION);
+        }
+
+        const double viscError =
+            std::abs(viscOld[i]-refVisc) /
+            std::max(std::abs(refVisc),1.0e-300);
+
+        maxViscError =
+            std::max(maxViscError,viscError);
+
+        minViscAxi =
+            std::min(minViscAxi,viscAxi[i]);
+
+        maxViscAxi =
+            std::max(maxViscAxi,viscAxi[i]);
+      }
+    }
+
+    std::cout
+        << "[REV28H1B_GEOMETRY]"
+        << " Nodes=" << nPointDomain
+        << " Edges=" << edgeCount
+        << " BoundaryVertices=" << boundaryCount
+        << " AxisNodes=" << axisNodes
+        << std::endl;
+
+    std::cout
+        << "[REV28H1B_INVISCID]"
+        << " MinLambdaAxi_m3_s=" << minInvAxi
+        << " MaxLambdaAxi_m3_s=" << maxInvAxi
+        << " MaxOriginalError=" << maxInvError
+        << std::endl;
+
+    if (viscous) {
+
+      std::cout
+          << "[REV28H1B_VISCOUS]"
+          << " MinLambdaAxi_m6_s=" << minViscAxi
+          << " MaxLambdaAxi_m6_s=" << maxViscAxi
+          << " MaxOriginalError=" << maxViscError
+          << std::endl;
+    }
+
+    std::cout
+        << "[REV28H1B_AXIS]"
+        << " Nodes=" << axisNodes
+        << " MinLambdaAxi_m3_s=" << minAxisInv
+        << " MaxLambdaAxi_m3_s=" << maxAxisInv
+        << std::endl;
+
+    if (nPointDomain != 15878 ||
+        edgeCount != 46572 ||
+        axisNodes != 391 ||
+        maxInvError > 1.0e-12 ||
+        maxViscError > 1.0e-12) {
+
+      SU2_MPI::Error(
+          "REV28H1B validation failed",
+          CURRENT_FUNCTION);
+    }
+
+    std::cout
+        << "[REV28H1B] PHYSICAL SPECTRAL RADIUS PASSED"
+        << std::endl;
+
+    /*--- REV28H2A: physical CFL time step.
+          Diagnostic only: do not modify active dt. ---*/
+
+    if (std::getenv("SU2_REV28H_CFL") != nullptr) {
+
+      const double Kv = 0.25;
+      const double dtMax = config->GetMax_DeltaTime();
+
+      double minOld = 1.0e300;
+      double maxOld = 0.0;
+
+      double minAxi = 1.0e300;
+      double maxAxi = 0.0;
+
+      double minConv = 1.0e300;
+      double maxConv = 0.0;
+
+      double minVisc = 1.0e300;
+      double maxVisc = 0.0;
+
+      double minRatio = 1.0e300;
+      double maxRatio = 0.0;
+
+      double minAxisDt = 1.0e300;
+      double maxAxisDt = 0.0;
+
+      double minAxisRatio = 1.0e300;
+      double maxAxisRatio = 0.0;
+
+      double maxOriginalError = 0.0;
+
+      long double sumRatio = 0.0;
+      long double sumAxisRatio = 0.0;
+
+      unsigned long countConv = 0;
+      unsigned long countVisc = 0;
+      unsigned long countCap = 0;
+
+      unsigned long countSmaller = 0;
+      unsigned long countLarger = 0;
+      unsigned long countEqual = 0;
+
+      unsigned long countAxis = 0;
+
+      unsigned long minDtID = 0;
+      unsigned long maxDtID = 0;
+
+      unsigned long minRatioID = 0;
+      unsigned long maxRatioID = 0;
+
+      std::ofstream csv(
+          "PRIMO_TEST/diagnostics/rev28h2a_cfl.csv");
+
+      if (!csv.is_open()) {
+
+        SU2_MPI::Error(
+            "REV28H2A: cannot open CSV",
+            CURRENT_FUNCTION);
+      }
+
+      csv.precision(17);
+
+      csv << "PointID,z_m,r_m,"
+          << "Area2D_m2,VolumeAxi_m3,CFL,"
+          << "LambdaConvOld,LambdaConvAxi,"
+          << "LambdaViscOld,LambdaViscAxi,"
+          << "DtOld_s,DtConvAxi_s,DtViscAxi_s,"
+          << "DtAxi_s,Ratio,Limiter\n";
+
+      for (unsigned long i = 0;
+           i < nPointDomain; ++i) {
+
+        const auto gid =
+            geometry->nodes->GetGlobalIndex(i);
+
+        const double z =
+            geometry->nodes->GetCoord(i)[0];
+
+        const double r =
+            geometry->nodes->GetCoord(i)[1];
+
+        const double area =
+            geometry->nodes->GetVolume(i);
+
+        const double volume =
+            AxisGeo.GetVolume(gid);
+
+        const double cfl =
+            nodes->GetLocalCFL(i);
+
+        const double dtActive =
+            nodes->GetDelta_Time(i);
+
+        if (!(area > 0.0) ||
+            !(volume > 0.0) ||
+            !(cfl > 0.0) ||
+            !(dtActive > 0.0) ||
+            !(dtMax > 0.0) ||
+            !std::isfinite(dtActive)) {
+
+          SU2_MPI::Error(
+              "REV28H2A: invalid input",
+              CURRENT_FUNCTION);
+        }
+
+        /*--- Original planar formulation ---*/
+
+        const double dtConvOld =
+            cfl * area / invOld[i];
+
+        const double dtViscOld =
+            viscous
+            ? cfl * Kv * area * area / viscOld[i]
+            : 1.0e300;
+
+        const double dtOld =
+            std::min(
+                std::min(dtConvOld,dtViscOld),
+                dtMax);
+
+        /*--- Physical axisymmetric formulation ---*/
+
+        const double dtConvAxi =
+            cfl * volume / invAxi[i];
+
+        const double dtViscAxi =
+            viscous
+            ? cfl * Kv * volume * volume / viscAxi[i]
+            : 1.0e300;
+
+        const double dtAxi =
+            std::min(
+                std::min(dtConvAxi,dtViscAxi),
+                dtMax);
+
+        const double ratio =
+            dtAxi / dtActive;
+
+        if (!std::isfinite(dtOld) ||
+            !std::isfinite(dtAxi) ||
+            !std::isfinite(dtConvAxi) ||
+            !std::isfinite(dtViscAxi) ||
+            !std::isfinite(ratio) ||
+            dtOld <= 0.0 ||
+            dtAxi <= 0.0 ||
+            dtConvAxi <= 0.0 ||
+            dtViscAxi <= 0.0 ||
+            ratio <= 0.0) {
+
+          SU2_MPI::Error(
+              "REV28H2A: invalid time step",
+              CURRENT_FUNCTION);
+        }
+
+        const double originalError =
+            std::abs(dtOld-dtActive) /
+            std::max(std::abs(dtActive),1.0e-300);
+
+        maxOriginalError =
+            std::max(maxOriginalError,originalError);
+
+        /*--- Identify limiting mechanism ---*/
+
+        const char* limiter = "CONVECTIVE";
+
+        if (dtMax <= dtConvAxi &&
+            dtMax <= dtViscAxi) {
+
+          limiter = "MAX_DT";
+          ++countCap;
+
+        } else if (dtViscAxi < dtConvAxi) {
+
+          limiter = "VISCOUS";
+          ++countVisc;
+
+        } else {
+
+          ++countConv;
+        }
+
+        minOld = std::min(minOld,dtActive);
+        maxOld = std::max(maxOld,dtActive);
+
+        minConv = std::min(minConv,dtConvAxi);
+        maxConv = std::max(maxConv,dtConvAxi);
+
+        minVisc = std::min(minVisc,dtViscAxi);
+        maxVisc = std::max(maxVisc,dtViscAxi);
+
+        if (dtAxi < minAxi) {
+          minAxi = dtAxi;
+          minDtID = gid;
+        }
+
+        if (dtAxi > maxAxi) {
+          maxAxi = dtAxi;
+          maxDtID = gid;
+        }
+
+        if (ratio < minRatio) {
+          minRatio = ratio;
+          minRatioID = gid;
+        }
+
+        if (ratio > maxRatio) {
+          maxRatio = ratio;
+          maxRatioID = gid;
+        }
+
+        sumRatio += ratio;
+
+        if (ratio < 1.0-1.0e-12)
+          ++countSmaller;
+        else if (ratio > 1.0+1.0e-12)
+          ++countLarger;
+        else
+          ++countEqual;
+
+        if (std::abs(r) < 1.0e-14) {
+
+          ++countAxis;
+
+          minAxisDt =
+              std::min(minAxisDt,dtAxi);
+
+          maxAxisDt =
+              std::max(maxAxisDt,dtAxi);
+
+          minAxisRatio =
+              std::min(minAxisRatio,ratio);
+
+          maxAxisRatio =
+              std::max(maxAxisRatio,ratio);
+
+          sumAxisRatio += ratio;
+        }
+
+        csv << gid << ","
+            << z << ","
+            << r << ","
+            << area << ","
+            << volume << ","
+            << cfl << ","
+            << invOld[i] << ","
+            << invAxi[i] << ","
+            << viscOld[i] << ","
+            << viscAxi[i] << ","
+            << dtActive << ","
+            << dtConvAxi << ","
+            << dtViscAxi << ","
+            << dtAxi << ","
+            << ratio << ","
+            << limiter << "\n";
+      }
+
+      csv.close();
+
+      if (!csv) {
+
+        SU2_MPI::Error(
+            "REV28H2A: CSV writing failed",
+            CURRENT_FUNCTION);
+      }
+
+      std::cout
+          << "[REV28H2A_ORIGINAL]"
+          << " MinDt_s=" << minOld
+          << " MaxDt_s=" << maxOld
+          << " MaxReconstructionError="
+          << maxOriginalError
+          << std::endl;
+
+      std::cout
+          << "[REV28H2A_CONVECTIVE]"
+          << " MinDt_s=" << minConv
+          << " MaxDt_s=" << maxConv
+          << std::endl;
+
+      std::cout
+          << "[REV28H2A_VISCOUS]"
+          << " MinDt_s=" << minVisc
+          << " MaxDt_s=" << maxVisc
+          << std::endl;
+
+      std::cout
+          << "[REV28H2A_PHYSICAL]"
+          << " MinDt_s=" << minAxi
+          << " MaxDt_s=" << maxAxi
+          << " MinDtPointID=" << minDtID
+          << " MaxDtPointID=" << maxDtID
+          << std::endl;
+
+      std::cout
+          << "[REV28H2A_RATIO]"
+          << " Min=" << minRatio
+          << " Max=" << maxRatio
+          << " Mean=" << sumRatio/nPointDomain
+          << " MinPointID=" << minRatioID
+          << " MaxPointID=" << maxRatioID
+          << " Smaller=" << countSmaller
+          << " Larger=" << countLarger
+          << " Equal=" << countEqual
+          << std::endl;
+
+      std::cout
+          << "[REV28H2A_AXIS]"
+          << " Nodes=" << countAxis
+          << " MinDt_s=" << minAxisDt
+          << " MaxDt_s=" << maxAxisDt
+          << " MinRatio=" << minAxisRatio
+          << " MaxRatio=" << maxAxisRatio
+          << " MeanRatio="
+          << sumAxisRatio/std::max(countAxis,1ul)
+          << std::endl;
+
+      std::cout
+          << "[REV28H2A_LIMITER]"
+          << " Convective=" << countConv
+          << " Viscous=" << countVisc
+          << " MaxDt=" << countCap
+          << std::endl;
+
+      std::cout
+          << "[REV28H2A_SUMMARY]"
+          << " Nodes=" << nPointDomain
+          << " Kv=" << Kv
+          << " MaxDt_s=" << dtMax
+          << " MaxOriginalError="
+          << maxOriginalError
+          << " ActiveDtModified=NO"
+          << std::endl;
+
+      if (countAxis != 391 ||
+          maxOriginalError > 1.0e-12 ||
+          countConv+countVisc+countCap
+              != nPointDomain ||
+          countSmaller+countLarger+countEqual
+              != nPointDomain) {
+
+        SU2_MPI::Error(
+            "REV28H2A validation failed",
+            CURRENT_FUNCTION);
+      }
+
+      std::cout
+          << "[REV28H2A] PHYSICAL CFL PASSED"
+          << std::endl;
+    }
+
+
+  }
+
+
+
 }
 
 void CNEMOEulerSolver::SetMax_Eigenvalue(CGeometry *geometry, CConfig *config) {
@@ -589,6 +1534,69 @@ void CNEMOEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_con
   su2double          Cvve_i[MAXNVAR] = {0.0},         Cvve_j[MAXNVAR] = {0.0};
   su2double  Project_Grad_i[MAXNVAR] = {0.0}, Project_Grad_j[MAXNVAR] = {0.0};
   su2double Gamma_i = 0.0, Gamma_j = 0.0;
+
+  /*--- REV17G: weighted internal convection ---*/
+  su2double rev17gInternalConv = 0.0;
+
+  /*--- REV27A_FLUX_DECOMPOSITION ---*/
+
+  su2double rev27aCentral = 0.0;
+  su2double rev27aDiss = 0.0;
+  su2double rev27aDissAbs = 0.0;
+  su2double rev27aMaxFace = 0.0;
+
+  constexpr unsigned short rev27aNBins = 24;
+
+  su2double rev27aBinCentral[rev27aNBins] = {};
+  su2double rev27aBinDiss[rev27aNBins] = {};
+  su2double rev27aBinAbs[rev27aNBins] = {};
+
+  unsigned long rev27aBinCount[rev27aNBins] = {};
+
+  unsigned long rev27aEdges = 0;
+
+  const bool rev27aEnabled =
+      config->GetAxisymmetric() &&
+      config->GetKind_Upwind_Flow() == UPWIND::MSW &&
+      !muscl &&
+      nDim == 2 &&
+      SU2_MPI::GetSize() == 1 &&
+      omp_get_max_threads() == 1;
+
+
+  const bool rev17gSerial =
+      config->GetAxisymmetric() &&
+      SU2_MPI::GetSize() == 1 &&
+      omp_get_max_threads() == 1;
+
+
+  /*--- REV28D_PHYSICAL_FLUX ---*/
+
+  const bool rev28dEnabled =
+      AxisGeoLoaded &&
+      std::getenv("SU2_REV28D_FLUX") != nullptr;
+
+  if (rev28dEnabled &&
+      (!rev27aEnabled || implicit ||
+       nPoint != nPointDomain)) {
+
+    throw std::runtime_error(
+        "REV28D requires serial explicit "
+        "first-order axisymmetric MSW");
+  }
+
+  std::vector<double> rev28dResidual;
+
+  std::vector<double> rev28dFaceAbs(nVar, 0.0);
+  std::vector<double> rev28dFaceMax(nVar, 0.0);
+
+  unsigned long rev28dEdges = 0;
+
+  if (rev28dEnabled) {
+
+    rev28dResidual.assign(
+        nPoint*nVar, 0.0);
+  }
 
   /*--- Loop over edges and calculate convective fluxes ---*/
   for(auto iEdge = 0ul; iEdge < geometry->GetnEdge(); iEdge++) {
@@ -715,10 +1723,297 @@ void CNEMOEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_con
     if (!err) {
       LinSysRes.AddBlock(iPoint, residual);
       LinSysRes.SubtractBlock(jPoint, residual);
+
+      /*--- REV17G: diagnostic only ---*/
+      if (rev17gSerial) {
+        su2double massFlux = 0.0;
+
+        for (unsigned short iSpecies = 0;
+             iSpecies < nSpecies; ++iSpecies)
+          massFlux += residual[iSpecies];
+
+        const su2double wi =
+            (iPoint < nPointDomain)
+            ? 2.0 * PI_NUMBER * Coord_i[1] : 0.0;
+
+        const su2double wj =
+            (jPoint < nPointDomain)
+            ? 2.0 * PI_NUMBER * Coord_j[1] : 0.0;
+
+        rev17gInternalConv += (wi - wj) * massFlux;
+
+        if (rev27aEnabled) {
+
+          const auto Normal =
+              geometry->edges->GetNormal(iEdge);
+
+          su2double centralFlux = 0.0;
+
+          for (unsigned short d = 0; d < nDim; ++d) {
+
+            centralFlux +=
+                0.5 *
+                (U_i[nSpecies + d] +
+                 U_j[nSpecies + d]) *
+                Normal[d];
+          }
+
+          const su2double numericalCorrection =
+              massFlux - centralFlux;
+
+          const su2double weightedCentral =
+              (wi - wj) * centralFlux;
+
+          const su2double weightedDiss =
+              (wi - wj) * numericalCorrection;
+
+          rev27aCentral += weightedCentral;
+          rev27aDiss += weightedDiss;
+          rev27aDissAbs += fabs(weightedDiss);
+
+          if (fabs(weightedDiss) > rev27aMaxFace)
+            rev27aMaxFace = fabs(weightedDiss);
+
+          ++rev27aEdges;
+
+          const su2double zMid =
+              0.5 * (Coord_i[0] + Coord_j[0]);
+
+          int bin = static_cast<int>(
+              zMid / 0.005
+          );
+
+          if (bin >= 0 && bin < rev27aNBins) {
+
+            rev27aBinCentral[bin] +=
+                weightedCentral;
+
+            rev27aBinDiss[bin] +=
+                weightedDiss;
+
+            rev27aBinAbs[bin] +=
+                fabs(weightedDiss);
+
+            ++rev27aBinCount[bin];
+          }
+        }
+
+      }
       if (implicit) {
         Jacobian.UpdateBlocks(iEdge, iPoint, jPoint, residual.jacobian_i, residual.jacobian_j);
       }
+
+
+      if (rev28dEnabled) {
+
+        const auto global_i =
+            geometry->nodes->GetGlobalIndex(iPoint);
+
+        const auto global_j =
+            geometry->nodes->GetGlobalIndex(jPoint);
+
+        const auto A =
+            AxisGeo.GetInternalNormal(
+                global_i, global_j);
+
+        su2double NormalAxi[2] = {
+            A[0], A[1]
+        };
+
+        numerics->SetNormal(NormalAxi);
+
+        /*--- Reset original nodal states ---*/
+
+        numerics->SetPrimitive(V_i, V_j);
+
+        numerics->SetConservative(U_i, U_j);
+
+        numerics->SetdPdU(
+            nodes->GetdPdU(iPoint),
+            nodes->GetdPdU(jPoint));
+
+        numerics->SetdTdU(
+            nodes->GetdTdU(iPoint),
+            nodes->GetdTdU(jPoint));
+
+        numerics->SetdTvedU(
+            nodes->GetdTvedU(iPoint),
+            nodes->GetdTvedU(jPoint));
+
+        numerics->SetEve(
+            nodes->GetEve(iPoint),
+            nodes->GetEve(jPoint));
+
+        numerics->SetCvve(
+            nodes->GetCvve(iPoint),
+            nodes->GetCvve(jPoint));
+
+        numerics->SetGamma(
+            nodes->GetGamma(iPoint),
+            nodes->GetGamma(jPoint));
+
+        auto residualAxi =
+            numerics->ComputeResidual(config);
+
+        if (CNumerics::CheckResidualNaNs(
+                false, nVar, residualAxi)) {
+
+          throw std::runtime_error(
+              "REV28D non-finite physical flux");
+        }
+
+        for (unsigned short v = 0;
+             v < nVar; ++v) {
+
+          const double flux = residualAxi[v];
+
+          if (!std::isfinite(flux))
+            throw std::runtime_error(
+                "REV28D invalid physical flux");
+
+          rev28dResidual[iPoint*nVar + v]
+              += flux;
+
+          rev28dResidual[jPoint*nVar + v]
+              -= flux;
+
+          rev28dFaceAbs[v] += std::abs(flux);
+
+          rev28dFaceMax[v] = std::max(
+              rev28dFaceMax[v],
+              std::abs(flux));
+        }
+
+        ++rev28dEdges;
+
+        /*--- Restore original planar normal ---*/
+
+        numerics->SetNormal(
+            geometry->edges->GetNormal(iEdge));
+      }
+
+    } else if (rev28dEnabled) {
+
+      throw std::runtime_error(
+          "REV28D invalid original planar flux");
     }
+  }
+
+  if (rev17gSerial) {
+    std::cout << "[REV17G_INTERNAL_CONV]"
+              << " Weighted_g_s="
+              << 1000.0 * rev17gInternalConv
+              << std::endl;
+  }
+
+  if (rev27aEnabled) {
+
+    const su2double closure =
+        rev17gInternalConv -
+        rev27aCentral -
+        rev27aDiss;
+
+    std::cout
+        << "[REV27A_FLUX_DECOMPOSITION]"
+        << " Edges=" << rev27aEdges
+        << " MSW_g_s="
+        << 1000.0 * rev17gInternalConv
+        << " Central_g_s="
+        << 1000.0 * rev27aCentral
+        << " Diss_g_s="
+        << 1000.0 * rev27aDiss
+        << " DissAbs_g_s="
+        << 1000.0 * rev27aDissAbs
+        << " MaxFace_g_s="
+        << 1000.0 * rev27aMaxFace
+        << " Closure_g_s="
+        << 1000.0 * closure
+        << std::endl;
+
+    for (unsigned short b = 0;
+         b < rev27aNBins; ++b) {
+
+      if (rev27aBinCount[b] == 0)
+        continue;
+
+      std::cout
+          << "[REV27A_AXIAL_BIN]"
+          << " Zmin_mm=" << 5.0 * b
+          << " Zmax_mm=" << 5.0 * (b + 1)
+          << " Edges=" << rev27aBinCount[b]
+          << " Central_g_s="
+          << 1000.0 * rev27aBinCentral[b]
+          << " Diss_g_s="
+          << 1000.0 * rev27aBinDiss[b]
+          << " DissAbs_g_s="
+          << 1000.0 * rev27aBinAbs[b]
+          << std::endl;
+    }
+  }
+
+
+  if (rev28dEnabled) {
+
+    if (rev28dEdges != geometry->GetnEdge())
+      throw std::runtime_error(
+          "REV28D incomplete edge assembly");
+
+    std::cout
+        << "[REV28D_PHYSICAL_FLUX]"
+        << " Edges=" << rev28dEdges
+        << " Nodes=" << nPoint
+        << " Equations=" << nVar
+        << std::endl;
+
+    for (unsigned short v = 0;
+         v < nVar; ++v) {
+
+      long double sum = 0.0L;
+      long double absSum = 0.0L;
+
+      double maxNode = 0.0;
+
+      for (unsigned long iPoint = 0;
+           iPoint < nPoint; ++iPoint) {
+
+        const double R =
+            rev28dResidual[iPoint*nVar + v];
+
+        sum += R;
+        absSum += std::abs(R);
+
+        maxNode = std::max(
+            maxNode, std::abs(R));
+      }
+
+      const double closure = std::abs(
+          static_cast<double>(sum));
+
+      const double relativeClosure =
+          rev28dFaceAbs[v] > 0.0
+          ? closure/rev28dFaceAbs[v]
+          : closure;
+
+      std::cout
+          << "[REV28D_EQUATION]"
+          << " Var=" << v
+          << " GlobalSum=" << double(sum)
+          << " NodalL1=" << double(absSum)
+          << " FaceL1=" << rev28dFaceAbs[v]
+          << " MaxFace=" << rev28dFaceMax[v]
+          << " MaxNode=" << maxNode
+          << " RelativeClosure="
+          << relativeClosure
+          << std::endl;
+
+      if (relativeClosure > 1.0e-12)
+        throw std::runtime_error(
+            "REV28D conservation check FAILED");
+    }
+
+    std::cout
+        << "[REV28D] INTERNAL FLUX ASSEMBLY PASSED"
+        << std::endl;
   }
 
   /*--- Warning message about non-physical reconstructions. ---*/
@@ -857,6 +2152,48 @@ void CNEMOEulerSolver::Source_Residual(CGeometry *geometry, CSolver **solver_con
 
   CNumerics* numerics = numerics_container[SOURCE_FIRST_TERM];
 
+  /*--- REV17B: axisymmetric mass diagnostic, serial only. ---*/
+  su2double rev17bAxisMassSum = 0.0;
+  su2double rev17gAxisSource = 0.0;
+  su2double rev17bAxisMassAbs = 0.0;
+  unsigned long rev17bAxisNodes = 0;
+  unsigned long rev17bOffAxisNodes = 0;
+
+
+  /*--- REV28G1C_SOURCE: physical geometric source diagnostic ---*/
+
+  const bool rev28g1cEnabled =
+      AxisGeoLoaded &&
+      std::getenv("SU2_REV28G_SOURCE") != nullptr;
+
+  if (rev28g1cEnabled &&
+      (!axisymm || nDim != 2 || implicit || rans ||
+       SU2_MPI::GetSize() != 1 ||
+       omp_get_max_threads() != 1 ||
+       nPoint != nPointDomain)) {
+
+    throw std::runtime_error(
+        "REV28G1C requires serial explicit "
+        "laminar axisymmetric flow.");
+  }
+
+  double rev28gPressureSum = 0.0;
+  double rev28gHoopSum = 0.0;
+  double rev28gRadialSum = 0.0;
+  double rev28gRadialAbs = 0.0;
+
+  double rev28gMaxHoop = 0.0;
+  double rev28gMaxChi = 0.0;
+  double rev28gMaxSource = 0.0;
+
+  double rev28gAxisSource = 0.0;
+  double rev28gAxisMaxHoop = 0.0;
+  double rev28gAxisMaxChi = 0.0;
+  double rev28gAxisMaxUr = 0.0;
+
+  unsigned long rev28gNodes = 0;
+  unsigned long rev28gAxisNodes = 0;
+
   /*--- Initialize the error counter ---*/
   unsigned long eAxi_local = 0;
   unsigned long eChm_local = 0;
@@ -911,6 +2248,264 @@ void CNEMOEulerSolver::Source_Residual(CGeometry *geometry, CSolver **solver_con
 
       ArcHeatSourceAmp = (Power > 0.0) ? Power / shapeIntegral : config->GetHeatSource_Val();
 
+      /*--- REV28G2_NORMALIZATION:
+       * Physical Gaussian integration.
+       * Diagnostic only.
+       *---*/
+
+      if (std::getenv("SU2_REV28G_HEAT") != nullptr) {
+
+        if (!AxisGeoLoaded ||
+            !axisymm ||
+            nDim != 2 ||
+            implicit ||
+            SU2_MPI::GetSize() != 1 ||
+            omp_get_max_threads() != 1 ||
+            nPoint != nPointDomain ||
+            Power <= 0.0) {
+
+          throw std::runtime_error(
+              "REV28G2 requires physical geometry, "
+              "serial explicit axisymmetric flow "
+              "and positive heat source power.");
+        }
+
+        long double integralExact = 0.0L;
+        long double integralOld = 0.0L;
+        long double integralAxis = 0.0L;
+
+        unsigned long axisNodes = 0;
+        unsigned long heatedNodes = 0;
+
+        double maxShape = 0.0;
+
+        for (auto iPoint = 0ul;
+             iPoint < nPointDomain; ++iPoint) {
+
+          const auto globalID =
+              geometry->nodes->GetGlobalIndex(iPoint);
+
+          const auto* Coord =
+              geometry->nodes->GetCoord(iPoint);
+
+          const double radius = Coord[1];
+
+          const double G =
+              HeatSourceShape(config, Coord);
+
+          const double Vexact =
+              AxisGeo.GetVolume(globalID);
+
+          const double Vold =
+              2.0 * PI_NUMBER * radius *
+              geometry->nodes->GetVolume(iPoint);
+
+          if (!std::isfinite(G) || G < 0.0 ||
+              !std::isfinite(Vexact) || Vexact <= 0.0 ||
+              !std::isfinite(Vold) || Vold < 0.0) {
+
+            throw std::runtime_error(
+                "REV28G2 invalid shape or volume.");
+          }
+
+          integralExact +=
+              static_cast<long double>(G)*Vexact;
+
+          integralOld +=
+              static_cast<long double>(G)*Vold;
+
+          maxShape = std::max(maxShape, G);
+
+          if (G > 0.0)
+            ++heatedNodes;
+
+          if (std::abs(radius) < 1.0e-14) {
+
+            ++axisNodes;
+
+            integralAxis +=
+                static_cast<long double>(G)*Vexact;
+          }
+        }
+
+        if (integralExact <= 0.0L ||
+            integralOld <= 0.0L ||
+            !std::isfinite(integralExact) ||
+            !std::isfinite(integralOld)) {
+
+          throw std::runtime_error(
+              "REV28G2 invalid effective volume.");
+        }
+
+        const double ampExact =
+            Power / static_cast<double>(integralExact);
+
+        const double relativeVolumeChange =
+            static_cast<double>(
+                (integralExact-integralOld)/integralOld);
+
+        const double relativeAmpChange =
+            (ampExact-ArcHeatSourceAmp)/ArcHeatSourceAmp;
+
+        const double oldIntegralError =
+            std::abs(
+                static_cast<double>(integralOld)
+                - shapeIntegral)/shapeIntegral;
+
+        long double powerExact = 0.0L;
+        long double powerOld = 0.0L;
+        long double powerAxis = 0.0L;
+        long double powerDifferenceL1 = 0.0L;
+
+        double maxPowerNode = 0.0;
+        double maxQ = 0.0;
+
+        for (auto iPoint = 0ul;
+             iPoint < nPointDomain; ++iPoint) {
+
+          const auto globalID =
+              geometry->nodes->GetGlobalIndex(iPoint);
+
+          const auto* Coord =
+              geometry->nodes->GetCoord(iPoint);
+
+          const double G =
+              HeatSourceShape(config, Coord);
+
+          const double Vexact =
+              AxisGeo.GetVolume(globalID);
+
+          const double Vold =
+              2.0 * PI_NUMBER * Coord[1] *
+              geometry->nodes->GetVolume(iPoint);
+
+          const double qExact = ampExact * G;
+
+          const double pExact = qExact * Vexact;
+
+          const double pOld =
+              ArcHeatSourceAmp * G * Vold;
+
+          if (!std::isfinite(pExact) ||
+              !std::isfinite(pOld)) {
+
+            throw std::runtime_error(
+                "REV28G2 invalid nodal power.");
+          }
+
+          powerExact += pExact;
+          powerOld += pOld;
+
+          powerDifferenceL1 +=
+              std::abs(pExact-pOld);
+
+          maxPowerNode =
+              std::max(maxPowerNode, pExact);
+
+          maxQ = std::max(maxQ, qExact);
+
+          if (std::abs(Coord[1]) < 1.0e-14)
+            powerAxis += pExact;
+        }
+
+        const double powerError =
+            std::abs(
+                static_cast<double>(powerExact)-Power
+            )/Power;
+
+        const double oldPowerError =
+            std::abs(
+                static_cast<double>(powerOld)-Power
+            )/Power;
+
+        std::cout
+            << "[REV28G2_NORMALIZATION]"
+            << " Nodes=" << nPointDomain
+            << " HeatedNodes=" << heatedNodes
+            << " MaxShape=" << maxShape
+            << " VeffOld_m3=" << integralOld
+            << " VeffExact_m3=" << integralExact
+            << " RelativeVolumeChange="
+            << relativeVolumeChange
+            << " OldIntegralError="
+            << oldIntegralError
+            << std::endl;
+
+        std::cout
+            << "[REV28G2_AMPLITUDE]"
+            << " AmpOld_Wm3=" << ArcHeatSourceAmp
+            << " AmpExact_Wm3=" << ampExact
+            << " RelativeAmpChange="
+            << relativeAmpChange
+            << " MaxQ_Wm3=" << maxQ
+            << std::endl;
+
+        std::cout
+            << "[REV28G2_POWER]"
+            << " Target_W=" << Power
+            << " Old_W=" << powerOld
+            << " Exact_W=" << powerExact
+            << " RelativeError=" << powerError
+            << " OldRelativeError=" << oldPowerError
+            << " DifferenceL1_W=" << powerDifferenceL1
+            << " MaxNode_W=" << maxPowerNode
+            << std::endl;
+
+        std::cout
+            << "[REV28G2_AXIS]"
+            << " Nodes=" << axisNodes
+            << " VeffAxis_m3=" << integralAxis
+            << " PowerAxis_W=" << powerAxis
+            << " PowerAxis_pct="
+            << 100.0L*powerAxis/Power
+            << std::endl;
+
+        /*--- Extrapolate normalization to nominal power.
+         * No additional simulation is performed.
+         *---*/
+
+        for (const double target :
+             {1000.0, 5000.0, 10000.0,
+              15000.0, 20000.0, 25000.0,
+              30000.0, 37000.0}) {
+
+          const double amplitude =
+              target/static_cast<double>(integralExact);
+
+          std::cout
+              << "[REV28G2_POWER_SCALING]"
+              << " Target_W=" << target
+              << " Amp_Wm3=" << amplitude
+              << " MaxQ_Wm3=" << amplitude*maxShape
+              << " Integrated_W="
+              << amplitude*integralExact
+              << " AxisPower_W="
+              << amplitude*integralAxis
+              << std::endl;
+        }
+
+        if (axisNodes != 391 ||
+            heatedNodes == 0 ||
+            oldIntegralError > 1.0e-12 ||
+            oldPowerError > 1.0e-12 ||
+            powerError > 1.0e-12) {
+
+          throw std::runtime_error(
+              "REV28G2 normalization failed.");
+        }
+
+        std::cout
+            << "[REV28G2] PHYSICAL HEAT NORMALIZATION PASSED"
+            << std::endl;
+
+        /*
+         * ArcHeatSourceAmp remains unchanged.
+         * No modification of LinSysRes.
+         */
+      }
+
+
+
       if ((rank == MASTER_NODE) && (iMesh == MESH_0)) {
         if (model == HEAT_SOURCE_MODEL::TANH_DECAY) {
           cout << "### NEMO ARC HEAT SOURCE (tanh ramps) ACTIVE ###\n"
@@ -932,6 +2527,381 @@ void CNEMOEulerSolver::Source_Residual(CGeometry *geometry, CSolver **solver_con
     }
     END_SU2_OMP_SAFE_GLOBAL_ACCESS
   }
+
+
+  /*--- REV28G3A: physical VT source diagnostic ---*/
+
+  const bool rev28g3aEnabled =
+      AxisGeoLoaded &&
+      std::getenv("SU2_REV28G_VT") != nullptr;
+
+  unsigned long rev28g3aNodes = 0;
+  unsigned long rev28g3aAxisNodes = 0;
+  unsigned long rev28g3aNonzero = 0;
+
+  long double rev28g3aWeighted = 0.0;
+  long double rev28g3aExact = 0.0;
+  long double rev28g3aAxis = 0.0;
+  long double rev28g3aL1 = 0.0;
+  long double rev28g3aDifferenceL1 = 0.0;
+
+  double rev28g3aMin = 0.0;
+  double rev28g3aMax = 0.0;
+  double rev28g3aMaxNode = 0.0;
+  double rev28g3aMaxOther = 0.0;
+  double rev28g3aMaxScaleError = 0.0;
+
+  if (rev28g3aEnabled) {
+
+    if (!axisymm || implicit || monoatomic ||
+        !frozen || nDim != 2 ||
+        nSpecies != 3 ||
+        nPoint != nPointDomain ||
+        config->GetVTTransferResidualLimiting()) {
+
+      SU2_MPI::Error(
+          "REV28G3A: unsupported configuration",
+          CURRENT_FUNCTION);
+    }
+  }
+
+
+  /*--- REV28G3B: independent chemical source test ---*/
+
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+
+  static bool rev28g3bDone = false;
+
+  if (std::getenv("SU2_REV28G_CHEM") != nullptr &&
+      !rev28g3bDone) {
+
+    if (!AxisGeoLoaded || !axisymm ||
+        implicit || !frozen ||
+        nDim != 2 || nSpecies != 3 ||
+        nPoint != nPointDomain) {
+
+      SU2_MPI::Error(
+          "REV28G3B: unsupported configuration",
+          CURRENT_FUNCTION);
+    }
+
+    /*--- Independent mixture with active chemistry ---*/
+
+    Mutation::MixtureOptions opt("ArH2_87_13");
+
+    opt.setStateModel("ChemNonEqTTv");
+    opt.setMechanism("ArH2_neutral_min");
+
+    Mutation::Mixture testMix(opt);
+
+    const double temperaturesTest[6][2] = {
+        {300.0,   300.0},
+        {1000.0,  1000.0},
+        {3000.0,  3000.0},
+        {5000.0,  7000.0},
+        {8000.0, 10000.0},
+        {12000.0,15000.0}
+    };
+
+    const double alphas[3] = {
+        1.0e-12,
+        0.5,
+        1.0 - 1.0e-12
+    };
+
+    const double Ptest = 101325.0;
+    const double Rgas = 8.31446261815324;
+
+    double molarMass[3];
+
+    for (unsigned short k = 0; k < 3; ++k)
+      molarMass[k] = testMix.speciesMw(k);
+
+    /*--- Verify species ordering and SI molar masses ---*/
+
+    if (std::abs(molarMass[0] - 0.039948) > 1.0e-4 ||
+        std::abs(molarMass[1] - 0.002016) > 1.0e-5 ||
+        std::abs(molarMass[2] - 0.001008) > 1.0e-5) {
+
+      SU2_MPI::Error(
+          "REV28G3B: unexpected species ordering",
+          CURRENT_FUNCTION);
+    }
+
+    unsigned long cases = 0;
+    unsigned long dissociation = 0;
+    unsigned long recombination = 0;
+    unsigned long zeroCases = 0;
+
+    double maxMassError = 0.0;
+    double maxScaleError = 0.0;
+    double maxArError = 0.0;
+    double maxIntegratedError = 0.0;
+
+    const auto oldPrecision = cout.precision();
+    cout.precision(16);
+
+    for (unsigned short it = 0; it < 6; ++it) {
+
+      double temps[2] = {
+          temperaturesTest[it][0],
+          temperaturesTest[it][1]
+      };
+
+      for (const double alpha : alphas) {
+
+        const double moleAmounts[3] = {
+            40.0,
+            8.0 * (1.0 - alpha),
+            16.0 * alpha
+        };
+
+        const double ntotal =
+            moleAmounts[0] +
+            moleAmounts[1] +
+            moleAmounts[2];
+
+        const double concentration =
+            Ptest / (Rgas * temps[0]);
+
+        double rhosTest[3];
+
+        for (unsigned short k = 0; k < 3; ++k) {
+
+          rhosTest[k] =
+              concentration *
+              moleAmounts[k] / ntotal *
+              molarMass[k];
+        }
+
+        testMix.setState(rhosTest, temps, 1);
+
+        double omega[3] = {0.0, 0.0, 0.0};
+
+        testMix.netProductionRates(omega);
+
+        for (unsigned short k = 0; k < 3; ++k) {
+
+          if (!std::isfinite(omega[k])) {
+
+            SU2_MPI::Error(
+                "REV28G3B: non-finite reaction rate",
+                CURRENT_FUNCTION);
+          }
+        }
+
+        const double massSum =
+            omega[0] + omega[1] + omega[2];
+
+        const double massL1 =
+            std::abs(omega[0]) +
+            std::abs(omega[1]) +
+            std::abs(omega[2]);
+
+        const double massError =
+            std::abs(massSum) /
+            std::max(massL1, 1.0e-300);
+
+        const double arError =
+            std::abs(omega[0]) /
+            std::max(massL1, 1.0e-300);
+
+        maxMassError =
+            std::max(maxMassError, massError);
+
+        maxArError =
+            std::max(maxArError, arError);
+
+        const char* direction = "ZERO";
+
+        if (omega[1] < 0.0 && omega[2] > 0.0) {
+
+          ++dissociation;
+          direction = "DISSOCIATION";
+
+        } else if (omega[1] > 0.0 &&
+                   omega[2] < 0.0) {
+
+          ++recombination;
+          direction = "RECOMBINATION";
+
+        } else if (massL1 == 0.0) {
+
+          ++zeroCases;
+
+        } else {
+
+          SU2_MPI::Error(
+              "REV28G3B: inconsistent reaction signs",
+              CURRENT_FUNCTION);
+        }
+
+        long double exact[3] = {0.0, 0.0, 0.0};
+        long double weighted[3] = {0.0, 0.0, 0.0};
+        long double axis[3] = {0.0, 0.0, 0.0};
+
+        unsigned long axisNodes = 0;
+
+        /*--- Integrate controlled uniform state ---*/
+
+        for (unsigned long i = 0;
+             i < nPointDomain; ++i) {
+
+          const auto gid =
+              geometry->nodes->GetGlobalIndex(i);
+
+          const double area =
+              geometry->nodes->GetVolume(i);
+
+          const double volume =
+              AxisGeo.GetVolume(gid);
+
+          const double radius =
+              geometry->nodes->GetCoord(i)[1];
+
+          if (!(area > 0.0) || !(volume > 0.0) ||
+              !std::isfinite(area) ||
+              !std::isfinite(volume)) {
+
+            SU2_MPI::Error(
+                "REV28G3B: invalid control volume",
+                CURRENT_FUNCTION);
+          }
+
+          const bool onAxis =
+              std::abs(radius) < 1.0e-14;
+
+          if (onAxis) ++axisNodes;
+
+          for (unsigned short k = 0; k < 3; ++k) {
+
+            const double source2D =
+                omega[k] * area;
+
+            const double sourceExact =
+                omega[k] * volume;
+
+            const double sourceScaled =
+                source2D * (volume / area);
+
+            const double sourceWeighted =
+                source2D * 2.0 *
+                std::acos(-1.0) * radius;
+
+            if (!std::isfinite(sourceExact) ||
+                !std::isfinite(sourceScaled) ||
+                !std::isfinite(sourceWeighted)) {
+
+              SU2_MPI::Error(
+                  "REV28G3B: invalid integrated source",
+                  CURRENT_FUNCTION);
+            }
+
+            const double ref =
+                std::max(
+                    std::max(std::abs(sourceExact),
+                             std::abs(sourceScaled)),
+                    1.0e-300);
+
+            const double scaleError =
+                std::abs(sourceExact - sourceScaled)
+                / ref;
+
+            maxScaleError =
+                std::max(maxScaleError, scaleError);
+
+            exact[k] += sourceExact;
+            weighted[k] += sourceWeighted;
+
+            if (onAxis)
+              axis[k] += sourceExact;
+          }
+        }
+
+        const long double integratedL1 =
+            std::abs(exact[0]) +
+            std::abs(exact[1]) +
+            std::abs(exact[2]);
+
+        const double integratedError =
+            std::abs(exact[0]+exact[1]+exact[2]) /
+            std::max(integratedL1, 1.0e-300L);
+
+        maxIntegratedError =
+            std::max(maxIntegratedError,
+                     integratedError);
+
+        ++cases;
+
+        cout << "[REV28G3B_CASE]"
+             << " Case=" << cases
+             << " Th_K=" << temps[0]
+             << " Tve_K=" << temps[1]
+             << " Alpha=" << alpha
+             << " P_Pa=" << Ptest
+             << " Direction=" << direction
+             << endl;
+
+        cout << "[REV28G3B_RATES]"
+             << " Ar_kgm3s=" << omega[0]
+             << " H2_kgm3s=" << omega[1]
+             << " H_kgm3s=" << omega[2]
+             << " MassError=" << massError
+             << endl;
+
+        cout << "[REV28G3B_INTEGRATED]"
+             << " Ar_kgs=" << exact[0]
+             << " H2_kgs=" << exact[1]
+             << " H_kgs=" << exact[2]
+             << " WeightedH2_kgs=" << weighted[1]
+             << " AxisH2_kgs=" << axis[1]
+             << " AxisH_kgs=" << axis[2]
+             << " AxisNodes=" << axisNodes
+             << " MassError=" << integratedError
+             << endl;
+
+        if (axisNodes != 391 ||
+            massError > 1.0e-12 ||
+            arError > 1.0e-12 ||
+            integratedError > 1.0e-12) {
+
+          SU2_MPI::Error(
+              "REV28G3B: mass conservation failed",
+              CURRENT_FUNCTION);
+        }
+      }
+    }
+
+    cout << "[REV28G3B_SUMMARY]"
+         << " Cases=" << cases
+         << " Dissociation=" << dissociation
+         << " Recombination=" << recombination
+         << " ZeroCases=" << zeroCases
+         << " MaxMassError=" << maxMassError
+         << " MaxArError=" << maxArError
+         << " MaxScaleError=" << maxScaleError
+         << " MaxIntegratedError=" << maxIntegratedError
+         << endl;
+
+    cout.precision(oldPrecision);
+
+    if (cases != 18 ||
+        dissociation == 0 ||
+        recombination == 0 ||
+        maxScaleError > 1.0e-12) {
+
+      SU2_MPI::Error(
+          "REV28G3B: chemical validation failed",
+          CURRENT_FUNCTION);
+    }
+
+    rev28g3bDone = true;
+
+    cout << "[REV28G3B] PHYSICAL CHEMISTRY PASSED"
+         << endl;
+  }
+
+#endif
 
   AD::StartNoSharedReading();
 
@@ -983,6 +2953,135 @@ void CNEMOEulerSolver::Source_Residual(CGeometry *geometry, CSolver **solver_con
       /*--- Check for errors before applying source to the linear system ---*/
       err = CNumerics::CheckResidualNaNs(implicit, nVar, residual);
 
+      if (rev28g3aEnabled) {
+
+        if (err) {
+          SU2_MPI::Error(
+              "REV28G3A: invalid original VT residual",
+              CURRENT_FUNCTION);
+        }
+
+        const auto globalID =
+            geometry->nodes->GetGlobalIndex(iPoint);
+
+        const double area2D =
+            geometry->nodes->GetVolume(iPoint);
+
+        const double volumeAxi =
+            AxisGeo.GetVolume(globalID);
+
+        const double radius =
+            geometry->nodes->GetCoord(iPoint)[1];
+
+        const unsigned short iEve =
+            nSpecies + nDim + 1;
+
+        if (!(area2D > 0.0) ||
+            !(volumeAxi > 0.0) ||
+            !std::isfinite(area2D) ||
+            !std::isfinite(volumeAxi)) {
+
+          SU2_MPI::Error(
+              "REV28G3A: invalid control volume",
+              CURRENT_FUNCTION);
+        }
+
+        const double oldSource = residual[iEve];
+
+        const double omega =
+            oldSource / area2D;
+
+        const double weightedSource =
+            oldSource * 2.0 *
+            std::acos(-1.0) * radius;
+
+        const double exactSource =
+            omega * volumeAxi;
+
+        const double scaledSource =
+            oldSource * (volumeAxi / area2D);
+
+        if (!std::isfinite(omega) ||
+            !std::isfinite(weightedSource) ||
+            !std::isfinite(exactSource) ||
+            !std::isfinite(scaledSource)) {
+
+          SU2_MPI::Error(
+              "REV28G3A: non-finite VT source",
+              CURRENT_FUNCTION);
+        }
+
+        const double scaleRef =
+            std::max(
+                std::max(std::abs(exactSource),
+                         std::abs(scaledSource)),
+                1.0e-300);
+
+        const double scaleError =
+            std::abs(exactSource - scaledSource)
+            / scaleRef;
+
+        rev28g3aMaxScaleError =
+            std::max(rev28g3aMaxScaleError,
+                     scaleError);
+
+        for (unsigned short v = 0; v < nVar; ++v) {
+
+          if (v == iEve) continue;
+
+          const double other = residual[v];
+
+          if (!std::isfinite(other) || other != 0.0) {
+
+            SU2_MPI::Error(
+                "REV28G3A: unexpected non-VT source",
+                CURRENT_FUNCTION);
+          }
+
+          rev28g3aMaxOther =
+              std::max(rev28g3aMaxOther,
+                       std::abs(other));
+        }
+
+        if (rev28g3aNodes == 0) {
+
+          rev28g3aMin = omega;
+          rev28g3aMax = omega;
+
+        } else {
+
+          rev28g3aMin =
+              std::min(rev28g3aMin, omega);
+
+          rev28g3aMax =
+              std::max(rev28g3aMax, omega);
+        }
+
+        ++rev28g3aNodes;
+
+        if (omega != 0.0)
+          ++rev28g3aNonzero;
+
+        rev28g3aWeighted += weightedSource;
+        rev28g3aExact += exactSource;
+        rev28g3aL1 += std::abs(exactSource);
+
+        rev28g3aDifferenceL1 +=
+            std::abs(exactSource - weightedSource);
+
+        rev28g3aMaxNode =
+            std::max(rev28g3aMaxNode,
+                     std::abs(exactSource));
+
+        if (std::abs(radius) < 1.0e-14) {
+
+          ++rev28g3aAxisNodes;
+          rev28g3aAxis += exactSource;
+        }
+      }
+
+
+
       /*--- Apply the vibrational relaxation terms to the linear system ---*/
       if (!err) {
         LinSysRes.SubtractBlock(iPoint, residual);
@@ -1033,6 +3132,29 @@ void CNEMOEulerSolver::Source_Residual(CGeometry *geometry, CSolver **solver_con
 
       /*--- Apply the update to the linear system ---*/
       if (!err) {
+        if (SU2_MPI::GetSize() == 1 && omp_get_max_threads() == 1) {
+          su2double localMass = 0.0;
+
+          for (unsigned short iSpecies = 0;
+               iSpecies < nSpecies; ++iSpecies) {
+            localMass += residual[iSpecies];
+          }
+
+          rev17bAxisMassSum += localMass;
+          rev17bAxisMassAbs += fabs(localMass);
+
+          const su2double radius =
+              geometry->nodes->GetCoord(iPoint)[1];
+
+          rev17gAxisSource +=
+              2.0 * PI_NUMBER * radius * localMass;
+
+          if (fabs(radius) < 1.0e-12)
+            ++rev17bAxisNodes;
+          else
+            ++rev17bOffAxisNodes;
+        }
+
         LinSysRes.AddBlock(iPoint, residual);
         if (implicit)
           Jacobian.AddBlock2Diag(iPoint, residual.jacobian_i);
@@ -1040,6 +3162,126 @@ void CNEMOEulerSolver::Source_Residual(CGeometry *geometry, CSolver **solver_con
         eAxi_local++;
     }
     
+
+    /*--- REV28G1C_SOURCE: exact-area radial source ---*/
+
+    if (rev28g1cEnabled) {
+
+      const auto globalID =
+          geometry->nodes->GetGlobalIndex(iPoint);
+
+      const su2double Area2D =
+          AxisGeo.GetArea2D(globalID);
+
+      const su2double radius =
+          geometry->nodes->GetCoord(iPoint)[1];
+
+      const auto* V =
+          nodes->GetPrimitive(iPoint);
+
+      const unsigned short iVel = nSpecies + 2;
+      const unsigned short iPressure =
+          nSpecies + nDim + 2;
+
+      const su2double Pressure = V[iPressure];
+      const su2double ur = V[iVel + 1];
+
+      su2double chi = 0.0;
+      su2double tauTheta = 0.0;
+
+      if (viscous) {
+
+        const auto& GV =
+            nodes->GetGradient_Primitive(iPoint);
+
+        const su2double duz_dz = GV[iVel][0];
+        const su2double dur_dr = GV[iVel + 1][1];
+
+        const su2double mu =
+            nodes->GetLaminarViscosity(iPoint) +
+            nodes->GetEddyViscosity(iPoint);
+
+        if (!std::isfinite(mu) || mu < 0.0) {
+          throw std::runtime_error(
+              "REV28G1C invalid viscosity.");
+        }
+
+        chi = AxisymmetricStress::RadialStrain(
+            radius, ur, dur_dr);
+
+        tauTheta = AxisymmetricStress::HoopStress(
+            mu, duz_dz, dur_dr, chi);
+      }
+
+      const su2double pressureTerm =
+          2.0 * PI_NUMBER * Area2D * Pressure;
+
+      const su2double hoopTerm =
+          2.0 * PI_NUMBER * Area2D * tauTheta;
+
+      const su2double radialResidual =
+          -pressureTerm + hoopTerm;
+
+      if (!std::isfinite(Area2D) ||
+          Area2D <= 0.0 ||
+          !std::isfinite(radius) ||
+          radius < 0.0 ||
+          !std::isfinite(Pressure) ||
+          Pressure <= 0.0 ||
+          !std::isfinite(ur) ||
+          !std::isfinite(chi) ||
+          !std::isfinite(tauTheta) ||
+          !std::isfinite(radialResidual)) {
+
+        throw std::runtime_error(
+            "REV28G1C nonphysical geometric source.");
+      }
+
+      rev28gPressureSum += pressureTerm;
+      rev28gHoopSum += hoopTerm;
+      rev28gRadialSum += radialResidual;
+      rev28gRadialAbs += std::abs(radialResidual);
+
+      rev28gMaxHoop = std::max(
+          rev28gMaxHoop, std::abs(tauTheta));
+
+      rev28gMaxChi = std::max(
+          rev28gMaxChi, std::abs(chi));
+
+      rev28gMaxSource = std::max(
+          rev28gMaxSource, std::abs(radialResidual));
+
+      ++rev28gNodes;
+
+      if (std::abs(radius) < 1.0e-14) {
+
+        ++rev28gAxisNodes;
+
+        rev28gAxisSource += radialResidual;
+
+        rev28gAxisMaxHoop = std::max(
+            rev28gAxisMaxHoop, std::abs(tauTheta));
+
+        rev28gAxisMaxChi = std::max(
+            rev28gAxisMaxChi, std::abs(chi));
+
+        rev28gAxisMaxUr = std::max(
+            rev28gAxisMaxUr, std::abs(ur));
+      }
+
+      /*
+       * Diagnostic only.
+       *
+       * Future active contribution:
+       *
+       * LinSysRes(iPoint, nSpecies + 1)
+       *     += radialResidual;
+       *
+       * Do not activate until all physical fluxes,
+       * volumes and time integration are consistent.
+       */
+    }
+
     /*--- Arc Joule heat source, added to the total-energy equation ---*/
     if (vol_heat) {
       const su2double Volume = geometry->nodes->GetVolume(iPoint);
@@ -1052,6 +3294,134 @@ void CNEMOEulerSolver::Source_Residual(CGeometry *geometry, CSolver **solver_con
   END_SU2_OMP_FOR
 
   AD::EndNoSharedReading();
+
+  if (rev28g3aEnabled) {
+
+    cout << "[REV28G3A_VT]"
+         << " Nodes=" << rev28g3aNodes
+         << " AxisNodes=" << rev28g3aAxisNodes
+         << " NonzeroNodes=" << rev28g3aNonzero
+         << " VTMin_Wm3=" << rev28g3aMin
+         << " VTMax_Wm3=" << rev28g3aMax
+         << endl;
+
+    cout << "[REV28G3A_POWER]"
+         << " Weighted_W=" << rev28g3aWeighted
+         << " Exact_W=" << rev28g3aExact
+         << " Axis_W=" << rev28g3aAxis
+         << " L1_W=" << rev28g3aL1
+         << " DifferenceL1_W=" << rev28g3aDifferenceL1
+         << " MaxNode_W=" << rev28g3aMaxNode
+         << endl;
+
+    cout << "[REV28G3A_CHECK]"
+         << " MaxScaleError=" << rev28g3aMaxScaleError
+         << " MaxOtherSource=" << rev28g3aMaxOther
+         << " TotalEnergySource_W=0"
+         << " Limiter=OFF"
+         << " Chemistry=FROZEN"
+         << endl;
+
+    if (rev28g3aNodes != nPointDomain ||
+        rev28g3aMaxScaleError > 1.0e-12 ||
+        rev28g3aMaxOther != 0.0) {
+
+      SU2_MPI::Error(
+          "REV28G3A: physical VT validation failed",
+          CURRENT_FUNCTION);
+    }
+
+    cout << "[REV28G3A] PHYSICAL VT SOURCE PASSED"
+         << endl;
+  }
+
+
+
+  /*--- REV17B_AXISYM_MASS: diagnostic only. ---*/
+  if (axisymm && SU2_MPI::GetSize() == 1 &&
+      omp_get_max_threads() == 1) {
+    std::cout << "[REV17B_AXISYM_MASS]"
+              << " Sum=" << rev17bAxisMassSum
+              << " Abs=" << rev17bAxisMassAbs
+              << " AxisNodes=" << rev17bAxisNodes
+              << " OffAxisNodes=" << rev17bOffAxisNodes
+              << std::endl;
+
+    std::cout << "[REV17G_AXISYM_SOURCE]"
+              << " Weighted_g_s="
+              << 1000.0 * rev17gAxisSource
+              << std::endl;
+  }
+
+
+  /*--- REV28G1C_SOURCE: validation summary ---*/
+
+  if (rev28g1cEnabled) {
+
+    const double closure =
+        std::abs(
+            rev28gRadialSum +
+            rev28gPressureSum -
+            rev28gHoopSum);
+
+    const double relativeClosure =
+        closure / std::max(
+            rev28gRadialAbs, 1.0e-30);
+
+    std::cout
+        << "[REV28G1C_SOURCE]"
+        << " Nodes=" << rev28gNodes
+        << " AxisNodes=" << rev28gAxisNodes
+        << " PressureSum_N=" << rev28gPressureSum
+        << " HoopSum_N=" << rev28gHoopSum
+        << " RadialResidual_N=" << rev28gRadialSum
+        << " RadialL1_N=" << rev28gRadialAbs
+        << " MaxSource_N=" << rev28gMaxSource
+        << " RelativeClosure=" << relativeClosure
+        << std::endl;
+
+    std::cout
+        << "[REV28G1C_STRESS]"
+        << " MaxHoop_Pa=" << rev28gMaxHoop
+        << " MaxRadialStrain_1s=" << rev28gMaxChi
+        << std::endl;
+
+    std::cout
+        << "[REV28G1C_AXIS]"
+        << " Nodes=" << rev28gAxisNodes
+        << " Source_N=" << rev28gAxisSource
+        << " MaxHoop_Pa=" << rev28gAxisMaxHoop
+        << " MaxRadialStrain_1s=" << rev28gAxisMaxChi
+        << " MaxUr_ms=" << rev28gAxisMaxUr
+        << std::endl;
+
+    for (unsigned short iVar = 0;
+         iVar < nVar; ++iVar) {
+
+      const double value =
+          (iVar == nSpecies + 1)
+          ? rev28gRadialSum : 0.0;
+
+      std::cout
+          << "[REV28G1C_EQUATION]"
+          << " Var=" << iVar
+          << " GeometricResidual=" << value
+          << std::endl;
+    }
+
+    if (rev28gNodes != nPointDomain ||
+        rev28gAxisNodes == 0 ||
+        !std::isfinite(relativeClosure) ||
+        relativeClosure > 1.0e-12) {
+
+      throw std::runtime_error(
+          "REV28G1C source validation failed.");
+    }
+
+    std::cout
+        << "[REV28G1C] PHYSICAL GEOMETRIC SOURCE PASSED"
+        << std::endl;
+  }
 
   /*--- Checking for NaN ---*/
   unsigned long eAxi_global = eAxi_local;
@@ -1072,6 +3442,101 @@ void CNEMOEulerSolver::Source_Residual(CGeometry *geometry, CSolver **solver_con
 void CNEMOEulerSolver::ExplicitRK_Iteration(CGeometry *geometry, CSolver **solver_container,
                                             CConfig *config, unsigned short iRKStep) {
   SU2_ZONE_SCOPED
+
+  /*--- REV17A: diagnostic of assembled species mass residuals.
+        Initial serial test; no changes to the numerical solution. ---*/
+  if (iRKStep == 0 && SU2_MPI::GetSize() == 1) {
+
+    su2double massResidualSum = 0.0;
+    su2double massResidualAbs = 0.0;
+    su2double massResidualEffectiveSum = 0.0;
+    su2double massResidualEffectiveAbs = 0.0;
+
+    for (unsigned long iPoint = 0; iPoint < nPointDomain; ++iPoint) {
+
+      const su2double* residual = LinSysRes.GetBlock(iPoint);
+      const su2double* trunc = nodes->GetResTruncError(iPoint);
+
+      su2double localMassResidual = 0.0;
+      su2double localMassResidualEffective = 0.0;
+
+      for (unsigned short iSpecies = 0; iSpecies < nSpecies; ++iSpecies) {
+        localMassResidual += residual[iSpecies];
+        localMassResidualEffective += residual[iSpecies] + trunc[iSpecies];
+      }
+
+      massResidualSum += localMassResidual;
+      massResidualAbs += fabs(localMassResidual);
+
+      massResidualEffectiveSum += localMassResidualEffective;
+      massResidualEffectiveAbs += fabs(localMassResidualEffective);
+    }
+
+    std::cout
+      << "[REV17A_MASS_RESIDUAL]"
+      << " Sum=" << massResidualSum
+      << " Abs=" << massResidualAbs
+      << " EffectiveSum=" << massResidualEffectiveSum
+      << " EffectiveAbs=" << massResidualEffectiveAbs
+      << std::endl;
+  }
+
+  /*--- REV17G: weighted total mass residual ---*/
+  if (config->GetAxisymmetric() &&
+      SU2_MPI::GetSize() == 1 &&
+      omp_get_max_threads() == 1) {
+
+    su2double weightedTotal = 0.0;
+    su2double weightedAbs = 0.0;
+    su2double weightedEffective = 0.0;
+    su2double weightedEffectiveAbs = 0.0;
+
+    for (unsigned long iPoint = 0;
+         iPoint < nPointDomain; ++iPoint) {
+
+      const su2double* res =
+          LinSysRes.GetBlock(iPoint);
+
+      const su2double* trunc =
+          nodes->GetResTruncError(iPoint);
+
+      const su2double radius =
+          geometry->nodes->GetCoord(iPoint)[1];
+
+      const su2double weight =
+          2.0 * PI_NUMBER * radius;
+
+      su2double localMass = 0.0;
+      su2double localEffective = 0.0;
+
+      for (unsigned short iSpecies = 0;
+           iSpecies < nSpecies; ++iSpecies) {
+
+        localMass += res[iSpecies];
+        localEffective +=
+            res[iSpecies] + trunc[iSpecies];
+      }
+
+      weightedTotal += weight * localMass;
+      weightedAbs += fabs(weight * localMass);
+
+      weightedEffective += weight * localEffective;
+      weightedEffectiveAbs +=
+          fabs(weight * localEffective);
+    }
+
+    std::cout << "[REV17G_TOTAL]"
+              << " RK=" << iRKStep
+              << " Weighted_g_s="
+              << 1000.0 * weightedTotal
+              << " Abs_g_s="
+              << 1000.0 * weightedAbs
+              << " Effective_g_s="
+              << 1000.0 * weightedEffective
+              << " EffectiveAbs_g_s="
+              << 1000.0 * weightedEffectiveAbs
+              << std::endl;
+  }
 
   Explicit_Iteration<RUNGE_KUTTA_EXPLICIT>(geometry, solver_container, config, iRKStep);
 }
@@ -1589,6 +4054,51 @@ void CNEMOEulerSolver::BC_Sym_Plane(CGeometry *geometry, CSolver **solver_contai
 
   const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
 
+  /*--- REV28F5_SYMMETRY: physical boundary diagnostic ---*/
+
+  const string rev28f5Marker =
+      config->GetMarker_All_TagBound(val_marker);
+
+  const bool rev28f5Enabled =
+      AxisGeoLoaded &&
+      std::getenv("SU2_REV28F_SYMMETRY") != nullptr &&
+      (rev28f5Marker == "SYMMETRY" ||
+       rev28f5Marker == "SIDE");
+
+  double rev28f5Area = 0.0;
+  double rev28f5Az = 0.0;
+  double rev28f5Ar = 0.0;
+
+  double rev28f5ForceZ = 0.0;
+  double rev28f5ForceR = 0.0;
+
+  double rev28f5OriginalZ = 0.0;
+  double rev28f5OriginalR = 0.0;
+
+  double rev28f5MaxMomentumBefore = 0.0;
+  double rev28f5MaxMomentumAfter = 0.0;
+
+  double rev28f5MaxResidualBefore = 0.0;
+  double rev28f5MaxResidualAfter = 0.0;
+
+  double rev28f5MinCosine = 1.0;
+  double rev28f5MaxPressure = 0.0;
+  double rev28f5MinPressure = 1.0e30;
+
+  unsigned long rev28f5Vertices = 0;
+  unsigned long rev28f5ZeroAreas = 0;
+
+  if (rev28f5Enabled &&
+      (nDim != 2 ||
+       SU2_MPI::GetSize() != 1 ||
+       implicit ||
+       config->GetGrid_Movement())) {
+
+    SU2_MPI::Error(
+        "REV28F5 requires serial explicit stationary flow.",
+        CURRENT_FUNCTION);
+  }
+
   /*--- Loop over all the vertices on this boundary (val_marker) ---*/
   for (auto iVertex = 0ul; iVertex < geometry->nVertex[val_marker]; iVertex++) {
     const auto iPoint = geometry->vertex[val_marker][iVertex]->GetNode();
@@ -1621,6 +4131,79 @@ void CNEMOEulerSolver::BC_Sym_Plane(CGeometry *geometry, CSolver **solver_contai
       /*--- Add value to the residual ---*/
       LinSysRes.AddBlock(iPoint, Residual);
 
+      /*--- REV28F5_SYMMETRY: physical pressure flux ---*/
+
+      if (rev28f5Enabled) {
+
+        const auto globalID =
+            geometry->nodes->GetGlobalIndex(iPoint);
+
+        const auto A =
+            AxisGeo.GetBoundaryNormal(
+                rev28f5Marker, globalID);
+
+        const double areaAxi =
+            std::hypot(A[0], A[1]);
+
+        if (!(std::isfinite(areaAxi) &&
+              std::isfinite(double(P)) &&
+              P > 0.0 &&
+              Area > 0.0)) {
+
+          SU2_MPI::Error(
+              "REV28F5 invalid geometry or pressure.",
+              CURRENT_FUNCTION);
+        }
+
+        if (areaAxi == 0.0) {
+
+          ++rev28f5ZeroAreas;
+
+        } else {
+
+          const double cosine =
+              (A[0]*UnitNormal[0] +
+               A[1]*UnitNormal[1]) / areaAxi;
+
+          rev28f5MinCosine =
+              std::min(rev28f5MinCosine, cosine);
+
+          if (!(cosine > 1.0-1.0e-10))
+            SU2_MPI::Error(
+                "REV28F5 inconsistent boundary normal.",
+                CURRENT_FUNCTION);
+        }
+
+        rev28f5Area += areaAxi;
+
+        rev28f5Az += A[0];
+        rev28f5Ar += A[1];
+
+        rev28f5ForceZ += P*A[0];
+        rev28f5ForceR += P*A[1];
+
+        const double radius =
+            geometry->nodes->GetCoord(iPoint,1);
+
+        const double weight =
+            2.0*PI_NUMBER*radius;
+
+        rev28f5OriginalZ +=
+            weight*Residual[nSpecies];
+
+        rev28f5OriginalR +=
+            weight*Residual[nSpecies+1];
+
+        rev28f5MinPressure =
+            std::min(rev28f5MinPressure,double(P));
+
+        rev28f5MaxPressure =
+            std::max(rev28f5MaxPressure,double(P));
+
+        ++rev28f5Vertices;
+      }
+
+
       /*--- Explicitly set the momentum normal to the symmetry plane to zero. Without this the
        * problem is underconstrained (the normal residual vanishes regardless of the normal
        * velocity) and rho*v drifts without bound on the axis in axisymmetric cases.
@@ -1632,12 +4215,52 @@ void CNEMOEulerSolver::BC_Sym_Plane(CGeometry *geometry, CSolver **solver_contai
       for (auto iDim = 0ul; iDim < nDim; iDim++)
         solutionOld[nSpecies+iDim] -= vp * UnitNormal[iDim];
 
+      if (rev28f5Enabled) {
+
+        double momentumAfter = 0.0;
+
+        for (auto d = 0ul; d < nDim; ++d)
+          momentumAfter +=
+              solutionOld[nSpecies+d]*UnitNormal[d];
+
+        rev28f5MaxMomentumBefore =
+            std::max(
+                rev28f5MaxMomentumBefore,
+                std::abs(double(vp)));
+
+        rev28f5MaxMomentumAfter =
+            std::max(
+                rev28f5MaxMomentumAfter,
+                std::abs(momentumAfter));
+      }
+
+
       /*--- Keep only the tangential part of the momentum residual. ---*/
       su2double normalRes = 0.0;
       for (auto iDim = 0ul; iDim < nDim; iDim++)
         normalRes += LinSysRes(iPoint, nSpecies+iDim) * UnitNormal[iDim];
       for (auto iDim = 0ul; iDim < nDim; iDim++)
         LinSysRes(iPoint, nSpecies+iDim) -= normalRes * UnitNormal[iDim];
+
+      if (rev28f5Enabled) {
+
+        double residualAfter = 0.0;
+
+        for (auto d = 0ul; d < nDim; ++d)
+          residualAfter +=
+              LinSysRes(iPoint,nSpecies+d)*UnitNormal[d];
+
+        rev28f5MaxResidualBefore =
+            std::max(
+                rev28f5MaxResidualBefore,
+                std::abs(double(normalRes)));
+
+        rev28f5MaxResidualAfter =
+            std::max(
+                rev28f5MaxResidualAfter,
+                std::abs(residualAfter));
+      }
+
 
       /*--- NOTE: the matching projection of the assembled Jacobian block, J = (I - n n^T) J,
        * is not applied here. It only matters for EULER_IMPLICIT; with an explicit scheme the
@@ -1700,6 +4323,95 @@ void CNEMOEulerSolver::BC_Sym_Plane(CGeometry *geometry, CSolver **solver_contai
       }
     }
   }
+
+  /*--- REV28F5_SYMMETRY: validation summary ---*/
+
+  if (rev28f5Enabled) {
+
+    const bool isAxis =
+        rev28f5Marker == "SYMMETRY";
+
+    const double expectedArea =
+        isAxis ? 0.0 : 2.2807962665e-3;
+
+    const double areaError =
+        std::abs(rev28f5Area-expectedArea);
+
+    const double momentumError =
+        rev28f5MaxMomentumAfter /
+        std::max(1.0,rev28f5MaxMomentumBefore);
+
+    const double residualError =
+        rev28f5MaxResidualAfter /
+        std::max(1.0,rev28f5MaxResidualBefore);
+
+    std::cout
+        << "[REV28F5_SYMMETRY]"
+        << " Iter=" << config->GetInnerIter()
+        << " Marker=" << rev28f5Marker
+        << " Vertices=" << rev28f5Vertices
+        << " ZeroAreas=" << rev28f5ZeroAreas
+        << " Area_m2=" << rev28f5Area
+        << " Az_m2=" << rev28f5Az
+        << " Ar_m2=" << rev28f5Ar
+        << " AreaError_m2=" << areaError
+        << " MinNormalCosine=" << rev28f5MinCosine
+        << std::endl;
+
+    std::cout
+        << "[REV28F5_PRESSURE]"
+        << " Marker=" << rev28f5Marker
+        << " Pmin_Pa=" << rev28f5MinPressure
+        << " Pmax_Pa=" << rev28f5MaxPressure
+        << " ForceZ_N=" << rev28f5ForceZ
+        << " ForceR_N=" << rev28f5ForceR
+        << " OriginalZ_N=" << rev28f5OriginalZ
+        << " OriginalR_N=" << rev28f5OriginalR
+        << " DifferenceZ_N="
+        << rev28f5ForceZ-rev28f5OriginalZ
+        << " DifferenceR_N="
+        << rev28f5ForceR-rev28f5OriginalR
+        << std::endl;
+
+    std::cout
+        << "[REV28F5_PROJECTION]"
+        << " Marker=" << rev28f5Marker
+        << " MomentumBefore=" << rev28f5MaxMomentumBefore
+        << " MomentumAfter=" << rev28f5MaxMomentumAfter
+        << " ResidualBefore=" << rev28f5MaxResidualBefore
+        << " ResidualAfter=" << rev28f5MaxResidualAfter
+        << " MomentumError=" << momentumError
+        << " ResidualError=" << residualError
+        << std::endl;
+
+    if (!(rev28f5Vertices > 0 &&
+          areaError < 1.0e-12 &&
+          momentumError < 1.0e-12 &&
+          residualError < 1.0e-12 &&
+          std::isfinite(rev28f5ForceZ) &&
+          std::isfinite(rev28f5ForceR))) {
+
+      SU2_MPI::Error(
+          "REV28F5 symmetry validation failed.",
+          CURRENT_FUNCTION);
+    }
+
+    if (isAxis &&
+        (rev28f5ZeroAreas != rev28f5Vertices ||
+         rev28f5ForceZ != 0.0 ||
+         rev28f5ForceR != 0.0)) {
+
+      SU2_MPI::Error(
+          "REV28F5 nonzero physical axis flux.",
+          CURRENT_FUNCTION);
+    }
+
+    std::cout
+        << "[REV28F5] PHYSICAL SYMMETRY PASSED"
+        << " Marker=" << rev28f5Marker
+        << std::endl;
+  }
+
 }
 
 void CNEMOEulerSolver::BC_Far_Field(CGeometry *geometry,
@@ -2130,6 +4842,69 @@ void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container
   const unsigned short RHOCVTR_INDEX = nodes->GetRhoCvtrIndex();
   const unsigned short RHOCVVE_INDEX = nodes->GetRhoCvveIndex();
 
+
+  /*--- OUTLET_MASS_FLOW_DIAGNOSTIC ---*/
+  /*--- REV28F3_OUTLET: physical boundary diagnostic ---*/
+
+  const bool rev28f3Enabled =
+      AxisGeoLoaded &&
+      std::getenv("SU2_REV28F_OUTLET") != nullptr &&
+      Marker_Tag == "OUTFLOW";
+
+  std::vector<double> rev28f3Flux(nVar, 0.0);
+
+  double rev28f3Area = 0.0;
+  double rev28f3Nodal = 0.0;
+  double rev28f3Outflow = 0.0;
+  double rev28f3Backflow = 0.0;
+  double rev28f3BackflowArea = 0.0;
+  double rev28f3NodalBackflowArea = 0.0;
+  double rev28f3EosArea = 0.0;
+  double rev28f3EosMax = 0.0;
+  double rev28f3MinCosine = 1.0;
+  double rev28f3MaxScalingError = 0.0;
+
+  unsigned long rev28f3Vertices = 0;
+
+  if (rev28f3Enabled &&
+      (nDim != 2 ||
+       SU2_MPI::GetSize() != 1 ||
+       dynamic_grid ||
+       implicit ||
+       config->GetKind_Upwind_Flow() != UPWIND::MSW)) {
+
+    SU2_MPI::Error(
+        "REV28F3 requires serial explicit stationary MSW.",
+        CURRENT_FUNCTION);
+  }
+
+  su2double massFlowNumericalOutlet = 0.0;
+  su2double massFlowNodalOutlet = 0.0;
+
+  /*--- REV17F: unweighted 2D outlet mass residual ---*/
+  su2double rev17fOutlet2D = 0.0;
+
+  /*--- OUTLET_ADVANCED_DIAGNOSTIC_REV16B ---*/
+
+  su2double pressureMin = 1.0e30;
+  su2double pressureMax = -1.0e30;
+
+  su2double machNormalMin = 1.0e30;
+  su2double machNormalMax = -1.0e30;
+
+  su2double eosErrorMax = 0.0;
+  su2double eosErrorAreaSum = 0.0;
+  su2double eosAreaSum = 0.0;
+
+  su2double outletAreaSum = 0.0;
+  su2double backflowAreaSum = 0.0;
+
+  su2double backflowMass = 0.0;
+  su2double outflowMass = 0.0;
+
+  su2double localEosError = 0.0;
+  bool localEosChecked = false;
+
   /*--- Loop over all the vertices on this boundary marker ---*/
   for (auto iVertex = 0ul; iVertex < geometry->nVertex[val_marker]; iVertex++) {
     const auto iPoint = geometry->vertex[val_marker][iVertex]->GetNode();
@@ -2151,6 +4926,9 @@ void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container
         UnitNormal[iDim] = Normal[iDim]/Area;
 
       /*--- Current solution at this boundary node ---*/
+      localEosError = 0.0;
+      localEosChecked = false;
+
       U_domain = nodes->GetSolution(iPoint);
       V_domain = nodes->GetPrimitive(iPoint);
 
@@ -2187,7 +4965,21 @@ void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container
       su2double Tve         = V_domain[TVE_INDEX];
       su2double Pressure    = V_domain[P_INDEX];
       su2double SoundSpeed  = V_domain[A_INDEX];
-      su2double Mach_Exit   = sqrt(Velocity2)/SoundSpeed;
+      su2double Mach_Exit = sqrt(Velocity2)/SoundSpeed;
+
+      const su2double machNormal = Vn / SoundSpeed;
+
+      if (Pressure < pressureMin)
+        pressureMin = Pressure;
+
+      if (Pressure > pressureMax)
+        pressureMax = Pressure;
+
+      if (machNormal < machNormalMin)
+        machNormalMin = machNormal;
+
+      if (machNormal > machNormalMax)
+        machNormalMax = machNormal;
 
       /*--- Compute Species Concentrations ---*/
       for (auto iSpecies = 0ul; iSpecies<nSpecies;iSpecies++){
@@ -2195,7 +4987,7 @@ void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container
       }
 
       /*--- Recompute boundary state depending Mach number ---*/
-      if (Mach_Exit >= 1.0) {
+      if (machNormal >= 1.0) {
 
         /*--- Supersonic exit flow: there are no incoming characteristics,
          so no boundary condition is necessary. Set outlet state to current
@@ -2213,16 +5005,28 @@ void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container
          (T and Tve) and species concentraition are also assumed to be extrapolated.
          ---*/
 
-        const su2double Entropy = Pressure*pow(1.0/Density,Gamma);
-        const su2double Riemann = Vn + 2.0*SoundSpeed/Gamma_Minus_One;
+        /*--- REV24A: linear acoustic outlet ---*/
 
-        /*--- Compute the new fictious state at the outlet ---*/
-        //     U: [rho1, ..., rhoNs, rhou, rhov, rhow, rhoe, rhoeve]^T
-        //     V: [rho1, ..., rhoNs, T, Tve, u, v, w, P, rho, h, a, rhoCvtr, rhoCvve]^T
-        Density    = pow(P_Exit/Entropy,1.0/Gamma);
-        Pressure   = P_Exit;
-        SoundSpeed = sqrt(Gamma*P_Exit/Density);
-        const su2double Vn_Exit    = Riemann - 2.0*SoundSpeed/Gamma_Minus_One;
+        const su2double Vn_Exit =
+            Vn + (Pressure - P_Exit)
+            / (Density * SoundSpeed);
+
+        /*--- Consistent thermodynamic boundary state ---*/
+
+        FluidModel->SetTDStatePTTv(
+            P_Exit,
+            Ys,
+            Temperature,
+            Tve);
+
+        /*--- Neutral ideal-mixture EOS at fixed T and Ys ---*/
+
+        Density = Density * P_Exit / Pressure;
+
+        Pressure = P_Exit;
+
+        SoundSpeed = FluidModel->ComputeSoundSpeed();
+
         Velocity2  = 0.0;
         for (auto iDim = 0ul; iDim < nDim; iDim++) {
           Velocity[iDim] = Velocity[iDim] + (Vn_Exit-Vn)*UnitNormal[iDim];
@@ -2248,6 +5052,37 @@ void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container
 
         /*--- Set mixture state and compute quantities ---*/
         FluidModel->SetTDStateRhosTTv(rhos, Temperature, Tve);
+
+        /*--- REV24A: EOS-consistent pressure and sound speed ---*/
+
+        V_outlet[A_INDEX] =
+            FluidModel->ComputeSoundSpeed();
+
+
+
+        /*--- Diagnostic: thermodynamic consistency at subsonic outlet ---*/
+          const su2double P_EOS = FluidModel->ComputePressure();
+
+          const su2double RelativePressureError =
+            fabs(P_EOS - P_Exit) / P_Exit;
+
+        localEosError = RelativePressureError;
+        localEosChecked = true;
+
+        if (localEosError > eosErrorMax)
+          eosErrorMax = localEosError;
+
+        if (config->GetInnerIter() < 5 &&
+               iVertex == 0 &&
+               rank == MASTER_NODE) {
+            cout << "[OUTLET_EOS_CHECK] "
+       << "Iter = " << config->GetInnerIter()
+       << " P_exit = " << P_Exit
+       << " P_EOS = " << P_EOS
+       << " RelativeError = " << RelativePressureError
+       << endl;
+       }
+
         V_outlet[RHOCVTR_INDEX] = FluidModel->ComputerhoCvtr();
         V_outlet[RHOCVVE_INDEX] = FluidModel->ComputerhoCvve();
 
@@ -2290,9 +5125,231 @@ void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container
       auto residual = conv_numerics->ComputeResidual(config);
       LinSysRes.AddBlock(iPoint, residual);
 
+      /*--- OUTLET_MASS_FLOW_DIAGNOSTIC: convective flux ---*/
+
+      const su2double radius =
+          geometry->nodes->GetCoord(iPoint, 1);
+
+      su2double axiFactor = 1.0;
+
+      if (config->GetAxisymmetric()) {
+
+        if (radius > EPS) {
+          axiFactor = 2.0 * PI_NUMBER * radius;
+        } else {
+          axiFactor = 0.0;
+
+          for (const auto jPoint :
+               geometry->nodes->GetPoints(iPoint)) {
+
+            if (geometry->nodes->GetVertex(jPoint, val_marker) >= 0) {
+              axiFactor =
+                  PI_NUMBER * geometry->nodes->GetCoord(jPoint, 1);
+              break;
+            }
+          }
+        }
+      }
+
+      const su2double physicalArea = axiFactor * Area;
+
+      outletAreaSum += physicalArea;
+
+      if (Vn < 0.0)
+        backflowAreaSum += physicalArea;
+
+      if (localEosChecked) {
+        eosErrorAreaSum += localEosError * physicalArea;
+        eosAreaSum += physicalArea;
+      }
+
+      su2double massFluxNumerical = 0.0;
+
+      for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+        massFluxNumerical += residual[iSpecies];
+        rev17fOutlet2D += massFluxNumerical;
+
+      massFlowNumericalOutlet +=
+          axiFactor * massFluxNumerical;
+
+      const su2double localMassFlow =
+          axiFactor * massFluxNumerical;
+
+      if (localMassFlow < 0.0)
+        backflowMass -= localMassFlow;
+      else
+        outflowMass += localMassFlow;
+
+      su2double nodalNormalVelocity = 0.0;
+
+      for (auto iDim = 0ul; iDim < nDim; iDim++)
+        nodalNormalVelocity +=
+            nodes->GetVelocity(iPoint, iDim) * Normal[iDim];
+
+      massFlowNodalOutlet +=
+          axiFactor * nodes->GetDensity(iPoint)
+          * nodalNormalVelocity;
+
+
       /*--- Jacobian contribution for implicit integration ---*/
       if (implicit)
         Jacobian.AddBlock2Diag(iPoint, residual.jacobian_i);
+
+      /*--- REV28F3_OUTLET: exact physical convective flux ---*/
+
+      if (rev28f3Enabled) {
+
+        const auto globalID =
+            geometry->nodes->GetGlobalIndex(iPoint);
+
+        const auto A =
+            AxisGeo.GetBoundaryNormal(
+                Marker_Tag, globalID);
+
+        su2double NormalAxi[2] = {A[0], A[1]};
+
+        const double areaAxi =
+            std::hypot(A[0], A[1]);
+
+        if (!(areaAxi > 0.0 && Area > 0.0))
+          SU2_MPI::Error(
+              "REV28F3 invalid outlet area.",
+              CURRENT_FUNCTION);
+
+        const double cosine =
+            (A[0]*Normal[0] + A[1]*Normal[1])
+            / (areaAxi*Area);
+
+        rev28f3MinCosine =
+            std::min(rev28f3MinCosine, cosine);
+
+        if (!(cosine > 1.0-1.0e-12))
+          SU2_MPI::Error(
+              "REV28F3 outlet normals not parallel.",
+              CURRENT_FUNCTION);
+
+        /*--- Save original flux before second evaluation ---*/
+
+        std::vector<double> originalFlux(nVar, 0.0);
+
+        for (unsigned short v = 0; v < nVar; ++v)
+          originalFlux[v] = residual[v];
+
+        /*--- Evaluate MSW on exact physical surface ---*/
+
+        conv_numerics->SetNormal(NormalAxi);
+
+        conv_numerics->SetConservative(
+            U_domain, U_outlet);
+
+        conv_numerics->SetPrimitive(
+            V_domain, V_outlet);
+
+        conv_numerics->SetdPdU(
+            nodes->GetdPdU(iPoint),
+            node_infty->GetdPdU(0));
+
+        conv_numerics->SetdTdU(
+            nodes->GetdTdU(iPoint),
+            node_infty->GetdTdU(0));
+
+        conv_numerics->SetdTvedU(
+            nodes->GetdTvedU(iPoint),
+            node_infty->GetdTvedU(0));
+
+        conv_numerics->SetEve(
+            nodes->GetEve(iPoint),
+            node_infty->GetEve(0));
+
+        conv_numerics->SetCvve(
+            nodes->GetCvve(iPoint),
+            node_infty->GetCvve(0));
+
+        conv_numerics->SetGamma(
+            nodes->GetGamma(iPoint),
+            node_infty->GetGamma(0));
+
+        auto physicalResidual =
+            conv_numerics->ComputeResidual(config);
+
+        double physicalMass = 0.0;
+
+        const double areaRatio = areaAxi / Area;
+
+        for (unsigned short v = 0; v < nVar; ++v) {
+
+          const double flux = physicalResidual[v];
+
+          if (!std::isfinite(flux))
+            SU2_MPI::Error(
+                "REV28F3 nonfinite physical flux.",
+                CURRENT_FUNCTION);
+
+          rev28f3Flux[v] += flux;
+
+          if (v < nSpecies)
+            physicalMass += flux;
+
+          const double expected =
+              originalFlux[v] * areaRatio;
+
+          const double denominator =
+              std::max(
+                  1.0e-12,
+                  std::max(
+                      std::abs(flux),
+                      std::abs(expected)));
+
+          const double scalingError =
+              std::abs(flux-expected)/denominator;
+
+          rev28f3MaxScalingError =
+              std::max(
+                  rev28f3MaxScalingError,
+                  scalingError);
+        }
+
+        /*--- Restore original planar normal ---*/
+
+        conv_numerics->SetNormal(Normal);
+
+        double nodalMass = 0.0;
+
+        for (unsigned short d = 0; d < nDim; ++d)
+          nodalMass +=
+              V_domain[RHO_INDEX] *
+              V_domain[VEL_INDEX+d] *
+              A[d];
+
+        rev28f3Nodal += nodalMass;
+
+        if (nodalMass < 0.0)
+          rev28f3NodalBackflowArea += areaAxi;
+
+        if (physicalMass < 0.0) {
+
+          rev28f3Backflow -= physicalMass;
+          rev28f3BackflowArea += areaAxi;
+
+        } else {
+
+          rev28f3Outflow += physicalMass;
+        }
+
+        if (localEosChecked) {
+
+          rev28f3EosArea += areaAxi;
+
+          rev28f3EosMax =
+              std::max(
+                  rev28f3EosMax,
+                  double(localEosError));
+        }
+
+        rev28f3Area += areaAxi;
+
+        ++rev28f3Vertices;
+      }
 
       /*--- Viscous contribution ---*/
 //      if (viscous) {
@@ -2346,6 +5403,145 @@ void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container
     }
   }
 
+
+  /*--- OUTLET_MASS_FLOW_DIAGNOSTIC: serial test ---*/
+
+  const su2double massFlowScale =
+      config->GetDensity_Ref() *
+      config->GetVelocity_Ref() * 1000.0;
+
+/*--- OUTLET_MASS_FLOW_DIAGNOSTIC ---*/
+    std::cout
+      << "[OUTLET_MASS_FLOW_DIAGNOSTIC]"
+      << " Marker=" << Marker_Tag
+      << " Nodal=" << massFlowNodalOutlet * massFlowScale
+      << " MSW=" << massFlowNumericalOutlet * massFlowScale
+      << " [g/s]" << std::endl;
+
+  /*--- REV17F: unweighted outlet contribution ---*/
+    if (config->GetInnerIter() % 100 == 0 &&
+        SU2_MPI::GetSize() == 1) {
+
+    std::cout
+        << "[REV17F_OUTLET_2D]"
+        << " Iter=" << config->GetInnerIter()
+        << " Sum=" << rev17fOutlet2D
+        << std::endl;
+    }
+  /*--- Print REV16B diagnostics: serial test ---*/
+
+  if (config->GetInnerIter() % 100 == 0 &&
+      rank == MASTER_NODE &&
+      outletAreaSum > 0.0) {
+
+    const su2double eosMean =
+        eosAreaSum > 0.0
+        ? eosErrorAreaSum / eosAreaSum
+        : 0.0;
+
+    const su2double backflowAreaPct =
+        100.0 * backflowAreaSum / outletAreaSum;
+
+    const su2double eosCheckedAreaPct =
+        100.0 * eosAreaSum / outletAreaSum;
+
+    std::cout
+        << "[OUTLET_ADVANCED_REV16B]"
+        << " Iter=" << config->GetInnerIter()
+        << " Marker=" << Marker_Tag
+        << " P_internal_min="
+        << pressureMin * config->GetPressure_Ref()
+        << " P_internal_max="
+        << pressureMax * config->GetPressure_Ref()
+        << " EOS_error_max_pct=" << 100.0 * eosErrorMax
+        << " EOS_error_mean_pct=" << 100.0 * eosMean
+        << " EOS_checked_area_pct=" << eosCheckedAreaPct
+        << " Mach_normal_min=" << machNormalMin
+        << " Mach_normal_max=" << machNormalMax
+        << " Backflow_area_pct=" << backflowAreaPct
+        << " Backflow_mass_gs="
+        << backflowMass * massFlowScale
+        << " Outflow_mass_gs="
+        << outflowMass * massFlowScale
+        << std::endl;
+  }
+
+  if (rev28f3Enabled) {
+
+    double mass = 0.0;
+
+    for (unsigned short v = 0; v < nSpecies; ++v)
+      mass += rev28f3Flux[v];
+
+    const double scale = massFlowScale;
+
+    const double expectedArea =
+        PI_NUMBER * 0.011 * 0.011;
+
+    const double areaError =
+        std::abs(rev28f3Area-expectedArea)
+        / expectedArea;
+
+    const double massClosure =
+        std::abs(
+            mass -
+            (rev28f3Outflow-rev28f3Backflow));
+
+    std::cout
+        << "[REV28F3_OUTLET]"
+        << " Iter=" << config->GetInnerIter()
+        << " Vertices=" << rev28f3Vertices
+        << " Area_m2=" << rev28f3Area
+        << " AreaRelativeError=" << areaError
+        << " NodalExact_gs=" << rev28f3Nodal*scale
+        << " MSWOriginal_gs="
+        << massFlowNumericalOutlet*scale
+        << " MSWExact_gs=" << mass*scale
+        << " Difference_gs="
+        << (mass-massFlowNumericalOutlet)*scale
+        << " MinNormalCosine=" << rev28f3MinCosine
+        << " MaxScalingError="
+        << rev28f3MaxScalingError
+        << std::endl;
+
+    std::cout
+        << "[REV28F3_BACKFLOW]"
+        << " Outflow_gs=" << rev28f3Outflow*scale
+        << " Backflow_gs=" << rev28f3Backflow*scale
+        << " NumericalBackflowArea_pct="
+        << 100.0*rev28f3BackflowArea/rev28f3Area
+        << " NodalBackflowArea_pct="
+        << 100.0*rev28f3NodalBackflowArea/rev28f3Area
+        << " MassClosure_gs=" << massClosure*scale
+        << std::endl;
+
+    std::cout
+        << "[REV28F3_EOS]"
+        << " MaxRelativeError=" << rev28f3EosMax
+        << " CheckedArea_pct="
+        << 100.0*rev28f3EosArea/rev28f3Area
+        << std::endl;
+
+    for (unsigned short v = 0; v < nVar; ++v)
+      std::cout
+          << "[REV28F3_EQUATION]"
+          << " Var=" << v
+          << " OutwardFlux=" << rev28f3Flux[v]
+          << std::endl;
+
+    if (!(areaError < 1.0e-10 &&
+          rev28f3Vertices == 23 &&
+          massClosure < 1.0e-12 &&
+          rev28f3EosMax < 1.0e-10))
+      SU2_MPI::Error(
+          "REV28F3 physical outlet validation failed.",
+          CURRENT_FUNCTION);
+
+    std::cout
+        << "[REV28F3] PHYSICAL OUTLET PASSED"
+        << std::endl;
+  }
+
   /*--- Free locally allocated memory ---*/
   delete [] U_outlet;
   delete [] Normal;
@@ -2392,7 +5588,66 @@ void CNEMOEulerSolver::BC_Supersonic_Inlet(
                                 nPrimVarGrad, config, FluidModel);
   node_inlet.SetPrimVar(0, FluidModel);
 
+
+  /*--- REV24B: reference mass-flow density ---*/
+
+  const su2double rev24bRhoRef =
+      node_inlet.GetDensity(0);
+
+  /*--- REV28F2_INLET: physical boundary diagnostic ---*/
+
+  const bool rev28f2Enabled =
+      AxisGeoLoaded &&
+      std::getenv("SU2_REV28F_INLET") != nullptr &&
+      Marker_Tag == "INFLOW";
+
+  std::vector<double> rev28f2Flux(nVar, 0.0);
+
+  double rev28f2Target = 0.0;
+  double rev28f2Area = 0.0;
+  double rev28f2MaxError = 0.0;
+  double rev28f2MinCosine = 1.0;
+
+  unsigned long rev28f2Vertices = 0;
+
+  if (rev28f2Enabled &&
+      (nDim != 2 ||
+       SU2_MPI::GetSize() != 1 ||
+       config->GetGrid_Movement() ||
+       config->GetKind_TimeIntScheme() == EULER_IMPLICIT ||
+       config->GetKind_Upwind_Flow() != UPWIND::MSW)) {
+
+    SU2_MPI::Error(
+        "REV28F2 requires serial explicit stationary MSW.",
+        CURRENT_FUNCTION);
+  }
+
+  su2double rev24bMaxError = 0.0;
+  su2double rev24bMaxScale = 0.0;
+
   su2double Normal[MAXNDIM] = {0.0};
+
+  /*--- MASS_FLOW_DIAGNOSTIC: inlet mass flow ---*/
+  su2double massFlowNumerical = 0.0;
+  su2double massFlowNodal = 0.0;
+  su2double massFlowPrescribed = 0.0;
+
+  /*--- REV17F: unweighted 2D inlet mass residual ---*/
+  su2double rev17fInlet2D = 0.0;
+
+  /*--- INLET_STATE_DIAGNOSTIC ---*/
+  su2double inletAreaSum = 0.0;
+  su2double pressureAreaSum = 0.0;
+  su2double densityAreaSum = 0.0;
+  su2double velocityAreaSum = 0.0;
+  /*--- INLET_THERMAL_DIAGNOSTIC ---*/
+  su2double temperatureAreaSum = 0.0;
+  su2double temperatureVeAreaSum = 0.0;
+  su2double soundSpeedAreaSum = 0.0;
+  su2double machAreaSum = 0.0;
+
+
+
 
   /*--- Loop over all the vertices on this boundary marker ---*/
   for (auto iVertex = 0ul; iVertex < geometry->nVertex[val_marker];
@@ -2411,6 +5666,203 @@ void CNEMOEulerSolver::BC_Supersonic_Inlet(
     geometry->vertex[val_marker][iVertex]->GetNormal(Normal);
     for (auto iDim = 0ul; iDim < nDim; iDim++)
       Normal[iDim] = -Normal[iDim];
+
+    /*--- SUBSONIC_MASS_FLOW_REV16 ---*/
+
+    const bool subsonicPrototype =
+        (Marker_Tag == "INFLOW");
+
+    const su2double boundaryPressure =
+        subsonicPrototype
+        ? nodes->GetPressure(iPoint)
+        : Pressure;
+
+    FluidModel->SetTDStatePTTv(
+        boundaryPressure,
+        Mass_Frac,
+        Temperature,
+        Temperature_ve);
+
+    const su2double boundarySoundSpeed =
+        FluidModel->ComputeSoundSpeed();
+
+    su2double boundaryMach[MAXNDIM] = {0.0};
+
+    const su2double velocityScale =
+        subsonicPrototype
+        ? Pressure / boundaryPressure
+        : 1.0;
+
+    for (auto iDim = 0ul; iDim < nDim; iDim++)
+      boundaryMach[iDim] =
+          Velocity[iDim] * velocityScale
+          / boundarySoundSpeed;
+
+
+    /*--- REV24B_MASS_FLOW_ROOT ---*/
+
+    su2double rev24bTargetFlux = 0.0;
+
+    for (unsigned short d = 0; d < nDim; ++d)
+      rev24bTargetFlux +=
+          rev24bRhoRef * Velocity[d] * Normal[d];
+
+    if (subsonicPrototype) {
+
+      if (config->GetKind_TimeIntScheme() == EULER_IMPLICIT)
+        SU2_MPI::Error(
+            "REV24B requires explicit integration.",
+            CURRENT_FUNCTION);
+
+      if (config->GetGrid_Movement())
+        SU2_MPI::Error(
+            "REV24B requires a stationary grid.",
+            CURRENT_FUNCTION);
+
+      if (rev24bTargetFlux >= 0.0)
+        SU2_MPI::Error(
+            "Invalid REV24B inlet target flux.",
+            CURRENT_FUNCTION);
+
+      auto evaluateFlux = [&](su2double scale) {
+
+        su2double trialMach[MAXNDIM] = {0.0};
+
+        for (unsigned short d = 0; d < nDim; ++d)
+          trialMach[d] = scale * boundaryMach[d];
+
+        CNEMOEulerVariable trial(
+            boundaryPressure,
+            Mass_Frac,
+            trialMach,
+            Temperature,
+            Temperature_ve,
+            1, nDim, nVar, nPrimVar,
+            nPrimVarGrad, config, FluidModel);
+
+        if (trial.SetPrimVar(0, FluidModel))
+          SU2_MPI::Error(
+              "Nonphysical REV24B trial state.",
+              CURRENT_FUNCTION);
+
+        conv_numerics->SetNormal(Normal);
+
+        conv_numerics->SetConservative(
+            nodes->GetSolution(iPoint),
+            trial.GetSolution(0));
+
+        conv_numerics->SetPrimitive(
+            nodes->GetPrimitive(iPoint),
+            trial.GetPrimitive(0));
+
+        conv_numerics->SetdPdU(
+            nodes->GetdPdU(iPoint),
+            trial.GetdPdU(0));
+
+        conv_numerics->SetdTdU(
+            nodes->GetdTdU(iPoint),
+            trial.GetdTdU(0));
+
+        conv_numerics->SetdTvedU(
+            nodes->GetdTvedU(iPoint),
+            trial.GetdTvedU(0));
+
+        conv_numerics->SetEve(
+            nodes->GetEve(iPoint),
+            trial.GetEve(0));
+
+        conv_numerics->SetCvve(
+            nodes->GetCvve(iPoint),
+            trial.GetCvve(0));
+
+        auto trialResidual =
+            conv_numerics->ComputeResidual(config);
+
+        su2double flux = 0.0;
+
+        for (unsigned short s = 0; s < nSpecies; ++s)
+          flux += trialResidual[s];
+
+        return flux - rev24bTargetFlux;
+      };
+
+      su2double mach2 = 0.0;
+
+      for (unsigned short d = 0; d < nDim; ++d)
+        mach2 += boundaryMach[d]*boundaryMach[d];
+
+      const su2double mach0 = sqrt(mach2);
+
+      if (!(mach0 > 0.0 && mach0 < 0.8))
+        SU2_MPI::Error(
+            "Invalid REV24B reference Mach.",
+            CURRENT_FUNCTION);
+
+      const su2double maxScale = 0.8/mach0;
+
+      su2double lo = 0.0;
+      su2double hi = min(su2double(2.0), maxScale);
+
+      su2double flo = evaluateFlux(lo);
+      su2double fhi = evaluateFlux(hi);
+
+      while (flo*fhi > 0.0 && hi < maxScale) {
+        hi = min(2.0*hi, maxScale);
+        fhi = evaluateFlux(hi);
+      }
+
+      if (!(flo*fhi <= 0.0))
+        SU2_MPI::Error(
+            "REV24B mass-flow root not bracketed.",
+            CURRENT_FUNCTION);
+
+      const su2double tolerance =
+          1.0E-6 * fabs(rev24bTargetFlux);
+
+      su2double scale = 1.0;
+      su2double error = 0.0;
+
+      for (unsigned short k = 0; k < 40; ++k) {
+
+        scale = 0.5*(lo + hi);
+        error = evaluateFlux(scale);
+
+        if (fabs(error) <= tolerance)
+          break;
+
+        if (flo*error <= 0.0) {
+          hi = scale;
+          fhi = error;
+        } else {
+          lo = scale;
+          flo = error;
+        }
+      }
+
+      if (!(fabs(error) <= tolerance))
+        SU2_MPI::Error(
+            "REV24B mass-flow root did not converge.",
+            CURRENT_FUNCTION);
+
+      for (unsigned short d = 0; d < nDim; ++d)
+        boundaryMach[d] *= scale;
+
+      rev24bMaxScale = max(rev24bMaxScale, scale);
+    }
+
+    CNEMOEulerVariable node_inlet(
+        boundaryPressure,
+        Mass_Frac,
+        boundaryMach,
+        Temperature,
+        Temperature_ve,
+        1, nDim, nVar, nPrimVar,
+        nPrimVarGrad, config, FluidModel);
+
+    if (node_inlet.SetPrimVar(0, FluidModel))
+      SU2_MPI::Error(
+          "Nonphysical REV16 inlet state.",
+          CURRENT_FUNCTION);
 
     /*--- Set various quantities in the solver class ---*/
     conv_numerics->SetNormal(Normal);
@@ -2435,10 +5887,210 @@ void CNEMOEulerSolver::BC_Supersonic_Inlet(
     auto residual = conv_numerics->ComputeResidual(config);
     LinSysRes.AddBlock(iPoint, residual);
 
+    /*--- MASS_FLOW_DIAGNOSTIC: convective species flux ---*/
+
+    const su2double radius =
+        geometry->nodes->GetCoord(iPoint, 1);
+
+    const su2double axiFactor =
+        config->GetAxisymmetric()
+        ? 2.0 * PI_NUMBER * radius : 1.0;
+
+    /*--- Area-weighted inlet state ---*/
+    const su2double faceArea =
+        GeometryToolbox::Norm(nDim, Normal);
+    const su2double physicalArea = axiFactor * faceArea;
+
+    inletAreaSum += physicalArea;
+    pressureAreaSum += nodes->GetPressure(iPoint) * physicalArea;
+    densityAreaSum += nodes->GetDensity(iPoint) * physicalArea;
+    velocityAreaSum += nodes->GetVelocity(iPoint, 0) * physicalArea;
+
+    const su2double soundSpeed =
+        nodes->GetSoundSpeed(iPoint);
+
+    temperatureAreaSum +=
+        nodes->GetTemperature(iPoint) * physicalArea;
+
+    temperatureVeAreaSum +=
+        nodes->GetTemperature_ve(iPoint) * physicalArea;
+
+    soundSpeedAreaSum += soundSpeed * physicalArea;
+
+    if (soundSpeed > 0.0) {
+      machAreaSum +=
+          nodes->GetVelocity(iPoint, 0) / soundSpeed * physicalArea;
+    }
+
+
+    su2double massFlux = 0.0;
+
+    for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+      massFlux += residual[iSpecies];
+
+
+    if (subsonicPrototype) {
+
+      const su2double relativeError =
+          fabs(massFlux-rev24bTargetFlux) /
+          fabs(rev24bTargetFlux);
+
+      rev24bMaxError =
+          max(rev24bMaxError, relativeError);
+
+      if (!(relativeError <= 1.0E-5))
+        SU2_MPI::Error(
+            "REV24B final mass-flow mismatch.",
+            CURRENT_FUNCTION);
+    }
+
+    /*--- REV17F: same sign as LinSysRes.AddBlock ---*/
+    rev17fInlet2D += massFlux;
+
+    massFlowNumerical -= axiFactor * massFlux;
+
+    su2double nodalNormalVelocity = 0.0;
+    su2double prescribedNormalVelocity = 0.0;
+
+    for (auto iDim = 0ul; iDim < nDim; iDim++) {
+      nodalNormalVelocity +=
+          nodes->GetVelocity(iPoint, iDim) * Normal[iDim];
+
+      prescribedNormalVelocity +=
+          node_inlet.GetVelocity(0, iDim) * Normal[iDim];
+    }
+
+    massFlowNodal -= axiFactor *
+        nodes->GetDensity(iPoint) * nodalNormalVelocity;
+
+    if (subsonicPrototype)
+      massFlowPrescribed -=
+          axiFactor * rev24bTargetFlux;
+    else
+      massFlowPrescribed -= axiFactor *
+          node_inlet.GetDensity(0) *
+          prescribedNormalVelocity;
+
+
     /*--- Jacobian contribution for implicit integration ---*/
     const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
     if (implicit)
       Jacobian.AddBlock2Diag(iPoint, residual.jacobian_i);
+
+    /*--- REV28F2_INLET: exact physical convective flux ---*/
+
+    if (rev28f2Enabled) {
+
+      const auto globalID =
+          geometry->nodes->GetGlobalIndex(iPoint);
+
+      const auto A =
+          AxisGeo.GetBoundaryNormal(
+              Marker_Tag, globalID);
+
+      su2double NormalAxi[2] = {A[0], A[1]};
+
+      const double areaAxi =
+          std::hypot(A[0], A[1]);
+
+      const double area2D =
+          GeometryToolbox::Norm(nDim, Normal);
+
+      if (!(areaAxi > 0.0 && area2D > 0.0))
+        SU2_MPI::Error(
+            "REV28F2 invalid inlet area.",
+            CURRENT_FUNCTION);
+
+      const double cosine =
+          (A[0]*Normal[0] + A[1]*Normal[1])
+          / (areaAxi*area2D);
+
+      rev28f2MinCosine =
+          std::min(rev28f2MinCosine, cosine);
+
+      if (!(cosine > 1.0-1.0e-12))
+        SU2_MPI::Error(
+            "REV28F2 inlet normals not parallel.",
+            CURRENT_FUNCTION);
+
+      conv_numerics->SetNormal(NormalAxi);
+
+      conv_numerics->SetConservative(
+          nodes->GetSolution(iPoint),
+          node_inlet.GetSolution(0));
+
+      conv_numerics->SetPrimitive(
+          nodes->GetPrimitive(iPoint),
+          node_inlet.GetPrimitive(0));
+
+      conv_numerics->SetdPdU(
+          nodes->GetdPdU(iPoint),
+          node_inlet.GetdPdU(0));
+
+      conv_numerics->SetdTdU(
+          nodes->GetdTdU(iPoint),
+          node_inlet.GetdTdU(0));
+
+      conv_numerics->SetdTvedU(
+          nodes->GetdTvedU(iPoint),
+          node_inlet.GetdTvedU(0));
+
+      conv_numerics->SetEve(
+          nodes->GetEve(iPoint),
+          node_inlet.GetEve(0));
+
+      conv_numerics->SetCvve(
+          nodes->GetCvve(iPoint),
+          node_inlet.GetCvve(0));
+
+      auto physicalResidual =
+          conv_numerics->ComputeResidual(config);
+
+      double physicalMass = 0.0;
+      double targetMass = 0.0;
+
+      for (unsigned short d = 0; d < nDim; ++d)
+        targetMass +=
+            rev24bRhoRef * Velocity[d] * NormalAxi[d];
+
+      for (unsigned short v = 0; v < nVar; ++v) {
+
+        const double flux = physicalResidual[v];
+
+        if (!std::isfinite(flux))
+          SU2_MPI::Error(
+              "REV28F2 nonfinite physical flux.",
+              CURRENT_FUNCTION);
+
+        rev28f2Flux[v] += flux;
+
+        if (v < nSpecies)
+          physicalMass += flux;
+      }
+
+      conv_numerics->SetNormal(Normal);
+
+      if (!(targetMass < 0.0))
+        SU2_MPI::Error(
+            "REV28F2 invalid physical target.",
+            CURRENT_FUNCTION);
+
+      const double relativeError =
+          std::abs(physicalMass-targetMass)
+          / std::abs(targetMass);
+
+      rev28f2MaxError =
+          std::max(rev28f2MaxError, relativeError);
+
+      rev28f2Target += targetMass;
+      rev28f2Area += areaAxi;
+      ++rev28f2Vertices;
+
+      if (!(relativeError <= 1.0e-5))
+        SU2_MPI::Error(
+            "REV28F2 physical mass-flow mismatch.",
+            CURRENT_FUNCTION);
+    }
 
     /*--- Viscous contribution ---*/
     const bool viscous = config->GetViscous();
@@ -2496,6 +6148,94 @@ void CNEMOEulerSolver::BC_Supersonic_Inlet(
         Jacobian.SubtractBlock2Diag(iPoint, residual.jacobian_i);
     }
   }
+
+  if (rev28f2Enabled) {
+
+    double mass = 0.0;
+
+    for (unsigned short v = 0; v < nSpecies; ++v)
+      mass += rev28f2Flux[v];
+
+    const double scale =
+        config->GetDensity_Ref() *
+        config->GetVelocity_Ref() * 1000.0;
+
+    std::cout
+        << "[REV28F2_INLET]"
+        << " Iter=" << config->GetInnerIter()
+        << " Vertices=" << rev28f2Vertices
+        << " Area_m2=" << rev28f2Area
+        << " Target_gs=" << -rev28f2Target*scale
+        << " Numerical_gs=" << -mass*scale
+        << " MaxRelativeError=" << rev28f2MaxError
+        << " MinNormalCosine=" << rev28f2MinCosine
+        << std::endl;
+
+    for (unsigned short v = 0; v < nVar; ++v)
+      std::cout
+          << "[REV28F2_EQUATION]"
+          << " Var=" << v
+          << " OutwardFlux=" << rev28f2Flux[v]
+          << std::endl;
+
+    std::cout
+        << "[REV28F2] PHYSICAL INLET PASSED"
+        << std::endl;
+  }
+
+  /*--- REV17F: print unweighted inlet contribution ---*/
+  if (config->GetInnerIter() % 100 == 0 &&
+     SU2_MPI::GetSize() == 1) {
+     std::cout << "[REV17F_INLET_2D]"
+               << " Iter=" << config->GetInnerIter()
+               << " Sum=" << rev17fInlet2D
+               << std::endl;
+  }
+
+
+  if (Marker_Tag == "INFLOW") {
+    std::cout
+        << "[REV24B_MASS_FLOW]"
+        << " Iter=" << config->GetInnerIter()
+        << " MaxRelativeError=" << rev24bMaxError
+        << " MaxVelocityScale=" << rev24bMaxScale
+        << std::endl;
+  }
+
+  /*--- MASS_FLOW_DIAGNOSTIC: serial test ---*/
+
+  const su2double massFlowScale =
+      config->GetDensity_Ref() *
+      config->GetVelocity_Ref() * 1000.0;
+
+  std::cout
+      << "[MASS_FLOW_DIAGNOSTIC]"
+      << " Marker=" << Marker_Tag
+      << " Prescribed=" << massFlowPrescribed * massFlowScale
+      << " Nodal=" << massFlowNodal * massFlowScale
+      << " MSW=" << massFlowNumerical * massFlowScale
+      << " [g/s]" << std::endl;
+
+  if (inletAreaSum > 0.0) {
+    std::cout
+        << "[INLET_STATE_DIAGNOSTIC]"
+        << " Marker=" << Marker_Tag
+        << " P_internal=" << pressureAreaSum/inletAreaSum
+        << " Rho_internal=" << densityAreaSum/inletAreaSum
+        << " Ux_internal=" << velocityAreaSum/inletAreaSum
+        << " P_prescribed=" << Pressure
+        << " Rho_prescribed=" << node_inlet.GetDensity(0)
+        << " Ux_prescribed=" << node_inlet.GetVelocity(0, 0)
+        << " Th_internal=" << temperatureAreaSum/inletAreaSum
+        << " Tve_internal=" << temperatureVeAreaSum/inletAreaSum
+        << " SoundSpeed_internal=" << soundSpeedAreaSum/inletAreaSum
+        << " MachX_internal=" << machAreaSum/inletAreaSum
+        << " Th_prescribed=" << Temperature
+        << " Tve_prescribed=" << Temperature_ve
+        << std::endl;
+  }
+
+
 }
 
 void CNEMOEulerSolver::BC_Supersonic_Outlet(

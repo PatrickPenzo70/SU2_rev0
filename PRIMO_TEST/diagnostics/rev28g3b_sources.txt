@@ -1,0 +1,675 @@
+========== CHEMICAL MECHANISM ==========
+<mechanism name="ArH2_neutral_min">
+
+    <arrhenius_units A="mol,cm,s,K" E="cal,mol,K" />
+
+    <reaction formula="H2+M=H+H+M">
+        <arrhenius A="4.50E+18" n="-1.0" T="52500.0" />
+        <M>Ar:1.0, H2:1.0, H:1.0</M>
+    </reaction>
+
+    <reaction formula="H+H+M=H2+M">
+        <arrhenius A="1.00E+18" n="-1.0" T="0.0" />
+        <M>Ar:1.0, H2:1.0, H:1.0</M>
+    </reaction>
+
+</mechanism>
+========== MUTATION++ MIXTURE ==========
+<mixture state_model="ChemNonEqTTv"
+         thermo_db="RRHO"
+         transport_db="wright"
+         mechanism="ArH2_neutral_min">
+
+    <species>
+        Ar H2 H
+    </species>
+
+    <element_compositions default="ArH2_87_13">
+        <composition name="ArH2_87_13" type="mole">
+            Ar:0.87, H:0.26
+        </composition>
+    </element_compositions>
+
+</mixture>
+========== MUTATION++ CONSTRUCTOR ==========
+36:CMutationTCLib::CMutationTCLib(const CConfig* config, unsigned short val_nDim): CNEMOGas(config, val_nDim){
+37-
+38-  Mutation::MixtureOptions opt(gas_model);
+39-  string transport_model;
+40-
+41-  /* Allocating memory*/
+42-  Cv_ks.resize(nEnergyEq*nSpecies,0.0);
+43-  es.resize(nEnergyEq*nSpecies,0.0);
+44-  omega_vec.resize(1,0.0);
+45-  CatRecombTable.resize(nSpecies,2) = 0;
+46-
+47-  /*--- Set up inputs to define type of mixture in the Mutation++ library ---*/
+48-
+49-  /*--- Define transport model ---*/
+50-  if(Kind_TransCoeffModel == TRANSCOEFFMODEL::WILKE)
+51-    transport_model = "Wilke";
+52-  else if (Kind_TransCoeffModel == TRANSCOEFFMODEL::GUPTAYOS)
+53-    transport_model = "Gupta-Yos";
+54-  else if (Kind_TransCoeffModel == TRANSCOEFFMODEL::CHAPMANN_ENSKOG)
+55-    transport_model = "Chapmann-Enskog_LDLT";
+56-
+57-  opt.setStateModel("ChemNonEqTTv");
+58-  if (frozen) opt.setMechanism("none");
+59-  opt.setViscosityAlgorithm(transport_model);
+60-  opt.setThermalConductivityAlgorithm(transport_model);
+61-
+62-  /* Initialize mixture object */
+63-  mix.reset(new Mutation::Mixture(opt));
+64-
+65-  // x1000 to have Molar Mass in kg/kmol
+66-  for(iSpecies = 0; iSpecies < nSpecies; iSpecies++)
+67-    MolarMass[iSpecies] = 1000* mix->speciesMw(iSpecies);
+68-
+69-  if (mix->hasElectrons()) { nHeavy = nSpecies-1; nEl = 1; }
+70-  else { nHeavy = nSpecies; nEl = 0; }
+71-
+72-  /*--- Set up catalytic recombination table. ---*/
+73-  // Creation/Destruction (+1/-1), Index of monoatomic reactants
+74-  // Monoatomic species (N,O) recombine into diaatomic (N2, O2) species
+75-  if (gas_model == "N2") {
+76-    CatRecombTable(0,0) =  1; CatRecombTable(0,1) = 1; // N2
+77-    CatRecombTable(1,0) = -1; CatRecombTable(1,1) = 1; // N
+78-
+79-  } else if (gas_model == "air_5"){
+80-    CatRecombTable(0,0) = -1; CatRecombTable(0,1) = 0; // N
+81-    CatRecombTable(1,0) = -1; CatRecombTable(1,1) = 1; // O
+82-    CatRecombTable(2,0) =  0; CatRecombTable(2,1) = 4; // NO
+83-    CatRecombTable(3,0) =  1; CatRecombTable(3,1) = 0; // N2
+84-    CatRecombTable(4,0) =  1; CatRecombTable(4,1) = 1; // O2
+85-
+86-  } else if (gas_model == "air_6") {
+87-    CatRecombTable(0,0) = -1; CatRecombTable(0,1) = 0; // N
+88-    CatRecombTable(1,0) = -1; CatRecombTable(1,1) = 1; // O
+89-    CatRecombTable(2,0) =  0; CatRecombTable(2,1) = 4; // NO
+90-    CatRecombTable(3,0) =  1; CatRecombTable(3,1) = 0; // N2
+91-    CatRecombTable(4,0) =  1; CatRecombTable(4,1) = 1; // O2
+92-    CatRecombTable(5,0) =  0; CatRecombTable(5,1) = 4; // Ar
+93-
+94-  } else {
+95-    if (config->GetCatalytic())
+96-      SU2_MPI::Error("Catalytic wall recombination not implemented for specified Mutation gas model.", CURRENT_FUNCTION);
+97-  }
+98-
+99-}
+100-
+101-CMutationTCLib::~CMutationTCLib(){}
+102-
+103-void CMutationTCLib::SetTDStateRhosTTv(vector<su2double>& val_rhos, su2double val_temperature, su2double val_temperature_ve){
+104-
+105-  temperatures[0] = val_temperature;
+106-  temperatures[1] = val_temperature_ve;
+107-
+108-  T   = temperatures[0];
+109-  Tve = temperatures[1];
+110-
+111-  rhos = val_rhos;
+112-
+113-  Density = 0.0;
+114-  for (iSpecies = 0; iSpecies < nSpecies; iSpecies++)
+115-    Density += rhos[iSpecies];
+116-
+117-  Pressure = ComputePressure();
+118-
+119-  mix->setState(rhos.data(), temperatures.data(), 1);
+120-
+121-}
+122-
+123-vector<su2double>& CMutationTCLib::GetSpeciesMolarMass(){
+124-
+125-   for(iSpecies = 0; iSpecies < nSpecies; iSpecies++) MolarMass[iSpecies] = 1000* mix->speciesMw(iSpecies); // x1000 to have Molar Mass in kg/kmol
+126-
+127-   return MolarMass;
+128-}
+129-
+130-vector<su2double>& CMutationTCLib::GetSpeciesCvTraRot(){
+131-
+132-   mix->getCvsMass(Cv_ks.data());
+133-
+134-   for(iSpecies = 0; iSpecies < nSpecies; iSpecies++) Cvtrs[iSpecies] = Cv_ks[iSpecies];
+135-
+136-   return Cvtrs;
+137-}
+138-
+139-
+140-vector<su2double>& CMutationTCLib::ComputeSpeciesCvVibEle(su2double val_T){
+141-
+142-   mix->getCvsMass(Cv_ks.data());
+143-
+144-   for(iSpecies = 0; iSpecies < nSpecies; iSpecies++) Cvves[iSpecies] = Cv_ks[nSpecies+iSpecies];
+145-
+146-   return Cvves;
+147-}
+148-
+149-
+150-/*--- REV20C: thermodynamically consistent neutral dPdU ---*/
+151-
+152-void CMutationTCLib::ComputedPdU_MPP_Neutral(
+153-    const su2double* V,
+154-    su2double* val_dPdU) {
+155-
+156-  const unsigned short T_INDEX = nSpecies;
+157-  const unsigned short TVE_INDEX = nSpecies + 1;
+158-  const unsigned short VEL_INDEX = nSpecies + 2;
+159-
+160-  vector<su2double> local_rhos(nSpecies);
+161-
+162-  for (unsigned short s = 0; s < nSpecies; ++s)
+163-    local_rhos[s] = V[s];
+164-
+165-  const su2double Th = V[T_INDEX];
+166-  const su2double Tv = V[TVE_INDEX];
+167-
+168-  /*--- Synchronize the complete thermodynamic state ---*/
+169-
+170-  SetTDStateRhosTTv(local_rhos, Th, Tv);
+171-
+172-  /*--- Retain original formulation for ionized mixtures ---*/
+173-
+174-  if (ionization || nEl != 0) {
+175-    const auto local_eves = ComputeSpeciesEve(Tv);
+176-    CNEMOGas::ComputedPdU(V, local_eves, val_dPdU);
+177-    return;
+178-  }
+179-
+180-  /*--- Obtain energies and heat capacities from Mutation++ ---*/
+181-
+182-  mix->getEnergiesMass(es.data());
+183-  mix->getCvsMass(Cv_ks.data());
+184-
+185-  su2double B = 0.0;
+186-  su2double C = 0.0;
+187-  su2double vel2 = 0.0;
+188-
+189-  for (unsigned short s = 0; s < nSpecies; ++s) {
+190-
+191-    const su2double Rs = Ru / MolarMass[s];
+192-
+193-    B += local_rhos[s] * Rs;
+194-    C += local_rhos[s] * Cv_ks[s];
+195-  }
+196-
+197-  for (unsigned short d = 0; d < nDim; ++d)
+198-    vel2 += V[VEL_INDEX+d] * V[VEL_INDEX+d];
+199-
+200-  if (!(C > 0.0))
+201-    SU2_MPI::Error(
+202-        "REV20C: non-positive translational heat capacity.",
+203-        CURRENT_FUNCTION);
+204-
+205-  const su2double kappa = B / C;
+206-
+207-  /*--- Species density derivatives ---*/
+208-
+209-  for (unsigned short s = 0; s < nSpecies; ++s) {
+210-
+211-    const su2double Rs = Ru / MolarMass[s];
+212-
+213-    const su2double e_tr =
+214-        es[s] - es[nSpecies+s];
+215-
+216-    val_dPdU[s] =
+========== THERMODYNAMIC STATE ==========
+103:void CMutationTCLib::SetTDStateRhosTTv(vector<su2double>& val_rhos, su2double val_temperature, su2double val_temperature_ve){
+104-
+105-  temperatures[0] = val_temperature;
+106-  temperatures[1] = val_temperature_ve;
+107-
+108-  T   = temperatures[0];
+109-  Tve = temperatures[1];
+110-
+111-  rhos = val_rhos;
+112-
+113-  Density = 0.0;
+114-  for (iSpecies = 0; iSpecies < nSpecies; iSpecies++)
+115-    Density += rhos[iSpecies];
+116-
+117-  Pressure = ComputePressure();
+118-
+119-  mix->setState(rhos.data(), temperatures.data(), 1);
+120-
+121-}
+122-
+123-vector<su2double>& CMutationTCLib::GetSpeciesMolarMass(){
+124-
+125-   for(iSpecies = 0; iSpecies < nSpecies; iSpecies++) MolarMass[iSpecies] = 1000* mix->speciesMw(iSpecies); // x1000 to have Molar Mass in kg/kmol
+126-
+127-   return MolarMass;
+128-}
+129-
+130-vector<su2double>& CMutationTCLib::GetSpeciesCvTraRot(){
+131-
+132-   mix->getCvsMass(Cv_ks.data());
+133-
+134-   for(iSpecies = 0; iSpecies < nSpecies; iSpecies++) Cvtrs[iSpecies] = Cv_ks[iSpecies];
+135-
+136-   return Cvtrs;
+137-}
+138-
+139-
+140-vector<su2double>& CMutationTCLib::ComputeSpeciesCvVibEle(su2double val_T){
+141-
+142-   mix->getCvsMass(Cv_ks.data());
+143-
+144-   for(iSpecies = 0; iSpecies < nSpecies; iSpecies++) Cvves[iSpecies] = Cv_ks[nSpecies+iSpecies];
+145-
+146-   return Cvves;
+147-}
+148-
+========== MUTATION++ HEADER ==========
+/*!
+ * \file CMutationTCLib.hpp
+ * \brief Defines the class for the link to Mutation++ ThermoChemistry library.
+ * \author C. Garbacz
+ * \version 8.5.0 "Harrier"
+ *
+ * SU2 Project Website: https://su2code.github.io
+ *
+ * The SU2 Project is maintained by the SU2 Foundation
+ * (http://su2foundation.org)
+ *
+ * Copyright 2012-2026, SU2 Contributors (cf. AUTHORS.md)
+ *
+ * SU2 is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * SU2 is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with SU2. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#pragma once
+
+#include "CNEMOGas.hpp"
+
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+#include "mutation++.h"
+
+/*!
+ * \derived class CMutationTCLib
+ * \brief Child class for Mutation++ nonequilibrium gas model.
+ * \author:  C. Garbacz
+ */
+class CMutationTCLib : public CNEMOGas {
+
+private:
+
+  std::unique_ptr<Mutation::Mixture> mix; /*!< \brief Pointer to object Mixture from Mutation++ library. */
+
+  vector<su2double> Cv_ks,                /*!< \brief Species specific heats at constant volume. */
+  es,                                     /*!< \brief Species energies. */
+  omega_vec;                              /*!< \brief Dummy vector for vibrational energy source term. */
+
+  su2double Tref;                         /*!< \brief Reference temperature. */
+
+public:
+
+  /*!
+   * \brief Constructor of the class.
+   */
+  CMutationTCLib(const CConfig* config, unsigned short val_nDim);
+
+  /*!
+   * \brief Destructor of the class.
+   */
+  virtual ~CMutationTCLib(void);
+
+  /*!
+   * \brief Set mixture therodynamic state.
+   * \param[in] rhos - Species partial densities.
+   * \param[in] T    - Translational/Rotational temperature.
+   * \param[in] Tve  - Vibrational/Electronic temperature.
+   */
+  void SetTDStateRhosTTv(vector<su2double>& val_rhos, su2double val_temperature, su2double val_temperature_ve) final;
+
+  /*!
+   * \brief Get species T-R specific heats at constant volume.
+   */
+  vector<su2double>& GetSpeciesCvTraRot() final;
+
+  /*!
+   * \brief Compute species V-E specific heats at constant volume.
+   */
+  vector<su2double>& ComputeSpeciesCvVibEle(su2double val_T) final;
+
+  /*!
+   * \brief Compute mixture energies (total internal energy and vibrational energy).
+   */
+  vector<su2double>& ComputeMixtureEnergies() final;
+
+  /*--- REV23C: consistent MSW intermediate state ---*/
+  bool ReconstructMSWState_REV23C(
+      const su2double* U,
+      su2double* V);
+
+  /*--- REV20C: Mutation++ neutral pressure derivatives ---*/
+  void ComputedPdU_MPP_Neutral(
+      const su2double* V,
+      su2double* val_dPdU);
+
+  /*--- REV21A: independent finite-difference test ---*/
+  void ValidatePressureDerivatives_REV21A(
+      const CConfig* config);
+
+
+
+  /*!
+   * \brief Compute vector of species V-E energy.
+   */
+  vector<su2double>& ComputeSpeciesEve(su2double val_T, bool vibe_only = false) final;
+
+  /*!
+   * \brief Compute species net production rates.
+   */
+  vector<su2double>& ComputeNetProductionRates(bool implicit, const su2double *V, const su2double* eve,
+                                               const su2double* cvve, const su2double* dTdU, const su2double* dTvedU,
+                                               su2double **val_jacobian) final;
+
+  /*!
+   * \brief Compute vibrational energy source term.
+   */
+  su2double ComputeEveSourceTerm() final;
+
+  /*!
+   * \brief Compute species enthalpies.
+   */
+  vector<su2double>& ComputeSpeciesEnthalpy(su2double val_T, su2double val_Tve, su2double *val_eves) final;
+
+  /*!
+   * \brief Get species diffusion coefficients.
+   */
+  vector<su2double>& GetDiffusionCoeff() final;
+
+  /*!
+   * \brief Get viscosity.
+   */
+  su2double GetViscosity() final;
+
+
+  /*!
+   * \brief Get T-R and V-E thermal conductivities vector.
+   */
+  vector<su2double>& GetThermalConductivities() final;
+
+  /*!
+   * \brief Compute translational and vibrational temperatures vector.
+   */
+  vector<su2double>& ComputeTemperatures(vector<su2double>& val_rhos, su2double rhoE, su2double rhoEve, su2double rhoEvel, su2double Tve_old) final;
+
+  /*!
+   * \brief Get species molar mass.
+   */
+  vector<su2double>& GetSpeciesMolarMass() final;
+
+  /*!
+   * \brief Get reference temperature.
+   */
+  vector<su2double>& GetRefTemperature() final;
+
+  /*!
+   * \brief Get species formation enthalpy.
+   */
+  vector<su2double>& GetSpeciesFormationEnthalpy() final;
+
+};
+#endif
+========== PREVIOUS REV21 TEST ==========
+236:void CMutationTCLib::ValidatePressureDerivatives_REV21A(
+237-    const CConfig* config) {
+238-
+239-  if (ionization || nEl != 0 ||
+240-      nSpecies != 3 || nDim != 2)
+241-    return;
+242-
+243-  /*--- Independent thermodynamic object ---*/
+244-
+245-  CMutationTCLib test(config, nDim);
+246-
+247-  const unsigned short nv = nSpecies+nDim+2;
+248-  const unsigned short iE = nSpecies+nDim;
+249-  const unsigned short iVE = iE+1;
+250-
+251-  const su2double cases[][2] = {
+252-      {300.0,   300.0},
+253-      {1000.0,  1000.0},
+254-      {3000.0,  3000.0},
+255-      {5000.0,  7000.0},
+256-      {8000.0, 10000.0},
+257-      {12000.0, 15000.0}
+258-  };
+259-
+260-  const auto old_precision = std::cout.precision();
+261-  std::cout.precision(16);
+262-
+263-  for (unsigned short icase = 0; icase < 6; ++icase) {
+264-
+265-  const su2double Th = cases[icase][0];
+266-  const su2double Tv = cases[icase][1];
+267-
+268-  std::cout
+269-      << "[REV21B_CASE]"
+270-      << " Case=" << icase
+271-      << " Th=" << Th
+272-      << " Tve=" << Tv
+273-      << std::endl;
+274-
+275-
+276-  vector<su2double> rs(nSpecies, 0.0);
+277-
+278-  /*--- Controlled neutral test composition ---*/
+279-
+280-  rs[0] = 1.35;
+281-  rs[1] = 0.0135;
+282-  rs[2] = 0.000001;
+283-
+284-  const su2double rho = rs[0]+rs[1]+rs[2];
+285-
+286-  const su2double uz = 10.0;
+287-  const su2double ur = 2.0;
+288-
+289-  test.SetTDStateRhosTTv(rs, Th, Tv);
+290-
+291-  const auto emix = test.ComputeMixtureEnergies();
+292-
+293-  vector<su2double> U(nv, 0.0);
+294-  vector<su2double> V(nSpecies+nDim+8, 0.0);
+295-  vector<su2double> analytical(nv, 0.0);
+296-
+297-  for (unsigned short s = 0; s < nSpecies; ++s) {
+298-    U[s] = rs[s];
+299-    V[s] = rs[s];
+300-  }
+301-
+302-  U[nSpecies]   = rho*uz;
+303-  U[nSpecies+1] = rho*ur;
+304-
+305-  U[iE] = rho*(emix[0]+0.5*(uz*uz+ur*ur));
+306-  U[iVE] = rho*emix[1];
+307-
+308-  V[nSpecies]   = Th;
+309-  V[nSpecies+1] = Tv;
+310-  V[nSpecies+2] = uz;
+311-  V[nSpecies+3] = ur;
+312-
+313-  test.ComputedPdU_MPP_Neutral(
+314-      V.data(), analytical.data());
+315-
+316-  const su2double p0 = test.ComputePressure();
+317-
+318-  /*--- Reconstruct pressure from conservative state ---*/
+319-
+320-  auto pressureFromU =
+321-      [&](const vector<su2double>& Q) -> su2double {
+322-
+323-    vector<su2double> r(nSpecies, 0.0);
+324-
+325-    su2double density = 0.0;
+326-
+327-    for (unsigned short s = 0; s < nSpecies; ++s) {
+328-      r[s] = Q[s];
+329-      density += r[s];
+330-    }
+331-
+332-    su2double momentum2 = 0.0;
+333-
+334-    for (unsigned short d = 0; d < nDim; ++d)
+335-      momentum2 += Q[nSpecies+d]*Q[nSpecies+d];
+336-
+337-    const su2double kinetic =
+338-        0.5*momentum2/density;
+339-
+340-    /*--- Reset inversion starting state ---*/
+341-
+342-    test.SetTDStateRhosTTv(rs, Th, Tv);
+343-
+344-    const auto temps = test.ComputeTemperatures(
+345-        r, Q[iE], Q[iVE], kinetic, Tv);
+346-
+347-    test.SetTDStateRhosTTv(
+348-        r, temps[0], temps[1]);
+349-
+350-    return test.ComputePressure();
+351-  };
+352-
+353-  const su2double p_reconstructed = pressureFromU(U);
+354-
+355-  std::cout
+356-      << "[REV21A_BASE]"
+357-      << " Th=" << Th
+358-      << " Tve=" << Tv
+359-      << " rho=" << rho
+360-      << " p0=" << p0
+361-      << " p_reconstructed=" << p_reconstructed
+362-      << " rhoE=" << U[iE]
+363-      << " rhoEve=" << U[iVE]
+364-      << std::endl;
+365-
+366-  const char* names[] = {
+367-      "rho_Ar", "rho_H2", "rho_H",
+368-      "rho_uz", "rho_ur", "rho_E", "rho_Eve"
+369-  };
+370-
+371-  const su2double factors[] = {
+372-      1.0e-3, 1.0e-4, 1.0e-5
+373-  };
+374-
+375-  for (unsigned short j = 0; j < nv; ++j) {
+376-
+377-    for (const auto factor : factors) {
+378-
+379-      su2double scale = fabs(U[j]);
+380-
+381-      if (j >= nSpecies && j < iE)
+382-        scale = std::max(scale, rho);
+383-
+384-      if (j == iE)
+385-        scale = std::max(scale, p0);
+386-
+387-      if (j == iVE)
+388-        scale = fabs(U[j]);
+389-
+390-      const su2double delta = factor*scale;
+391-
+392-      if (!(delta > 0.0)) {
+393-        std::cout
+394-            << "[REV21A_SKIP]"
+395-            << " Variable=" << names[j]
+396-            << " Reason=zero_perturbation"
+397-            << std::endl;
+398-        continue;
+399-      }
+400-
+401-      vector<su2double> Up = U;
+402-      vector<su2double> Um = U;
+403-
+404-      Up[j] += delta;
+405-      Um[j] -= delta;
+406-
+407-      const su2double pp = pressureFromU(Up);
+408-      const su2double pm = pressureFromU(Um);
+409-
+410-      const su2double numerical =
+411-          (pp-pm)/(2.0*delta);
+412-
+413-      const su2double abs_error =
+414-          fabs(numerical-analytical[j]);
+415-
+416-      const su2double denominator =
+417-          std::max(
+418-              std::max(fabs(numerical),
+419-                       fabs(analytical[j])),
+420-              su2double(1.0e-30));
+421-
+422-      const su2double rel_error =
+423-          abs_error/denominator;
+424-
+425-      std::cout
+426-          << "[REV21A_FD]"
+427-          << " Variable=" << names[j]
+428-          << " Factor=" << factor
+429-          << " Delta=" << delta
+430-          << " Analytic=" << analytical[j]
+431-          << " Numerical=" << numerical
+432-          << " Pplus=" << pp
+433-          << " Pminus=" << pm
+434-          << " DeltaP=" << pp-pm
+435-          << " AbsError=" << abs_error
+436-          << " RelError=" << rel_error
+437-          << std::endl;
+438-    }
+439-  }
+440-
+441-  } // REV21B temperature loop
+442-
+443-  std::cout.precision(old_precision);
+444-
+445-  std::cout
+446-      << "[REV21B_COMPLETE]"
+447-      << std::endl;
+448-}
+449-
+450-vector<su2double>& CMutationTCLib::ComputeMixtureEnergies(){
+451-
+452-  SetTDStateRhosTTv(rhos, T, Tve);
+453-
+454-  mix->mixtureEnergies(energies.data());
+455-
+456-  return energies;
+457-}
+458-
+459-vector<su2double>& CMutationTCLib::ComputeSpeciesEve(su2double val_T, bool vibe_only){
+460-
+461-  SetTDStateRhosTTv(rhos, T, val_T);
+462-
+463-  mix->getEnergiesMass(es.data());
+464-
+465-  for(iSpecies = 0; iSpecies < nSpecies; iSpecies++) eves[iSpecies] = es[nSpecies+iSpecies];
+466-
+467-  return eves;
+468-}
+469-
+470-vector<su2double>& CMutationTCLib::ComputeNetProductionRates(bool implicit, const su2double *V, const su2double* eve,
+471-                                               const su2double* cvve, const su2double* dTdU, const su2double* dTvedU,
+472-                                               su2double **val_jacobian){
+473-
+474-  mix->netProductionRates(ws.data());
+475-
+476-  return ws;
+========== CONFIGURATION ==========
+26:FLUID_MODEL= MUTATIONPP
+27:GAS_MODEL= ArH2_87_13
+33:GAS_COMPOSITION= ( 0.990008320946, 0.009991679053, 1.0E-12 )
+42:INLET_GAS_COMPOSITION= ( 0.990008320946, 0.009991679053, 1.0E-12 )
+44:FROZEN_MIXTURE= YES
+92:HEAT_SOURCE_POWER= 5000.0
+94:% Amplitude Q0 [W/m^3], used only if HEAT_SOURCE_POWER <= 0
