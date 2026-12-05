@@ -89,15 +89,21 @@ public:
       const su2double* U,
       su2double* V);
 
-  /*--- REV20C: Mutation++ neutral pressure derivatives ---*/
+    /*--- REV20C: Mutation++ neutral pressure derivatives ---*/
   void ComputedPdU_MPP_Neutral(
       const su2double* V,
       su2double* val_dPdU);
 
+  /*--- REV29D3A: consistent neutral thermodynamic Jacobian ---*/
+  void ComputeThermoDerivatives_MPP_Neutral(
+      const su2double* V,
+      su2double* val_dPdU,
+      su2double* val_dTdU,
+      su2double* val_dTvedU);
+
   /*--- REV21A: independent finite-difference test ---*/
   void ValidatePressureDerivatives_REV21A(
       const CConfig* config);
-
 
 
   /*!

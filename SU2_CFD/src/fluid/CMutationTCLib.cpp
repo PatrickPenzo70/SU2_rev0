@@ -1,7 +1,6 @@
 #include <cmath>
 #include <iostream>
 #include <algorithm>
-#include <cmath>
 /*!
  * \file CMutationTCLib.cpp
  * \brief Source of the Mutation++ 2T nonequilibrium gas model.
@@ -228,6 +227,175 @@ void CMutationTCLib::ComputedPdU_MPP_Neutral(
   val_dPdU[nSpecies+nDim] = kappa;
 
   val_dPdU[nSpecies+nDim+1] = -kappa;
+}
+
+
+/*----------------------------------------------------------*/
+/* REV29D3A: Thermodynamically consistent neutral Jacobian   */
+/* Mutation++ two-temperature model                         */
+/*----------------------------------------------------------*/
+
+void CMutationTCLib::ComputeThermoDerivatives_MPP_Neutral(
+    const su2double* V,
+    su2double* val_dPdU,
+    su2double* val_dTdU,
+    su2double* val_dTvedU) {
+
+  /*--- Conservative and primitive indices ---*/
+
+  const unsigned short IT  = nSpecies;
+  const unsigned short ITV = nSpecies + 1;
+  const unsigned short IV  = nSpecies + 2;
+
+  const unsigned short IE  = nSpecies + nDim;
+  const unsigned short IVE = IE + 1;
+
+  /*--- Supported thermodynamic model ---*/
+
+  if (ionization || nEl != 0 || nEnergyEq != 2) {
+    SU2_MPI::Error(
+        "REV29D3A: neutral two-temperature mixtures only.",
+        CURRENT_FUNCTION);
+  }
+
+  /*--- Recover species densities ---*/
+
+  vector<su2double> local_rhos(nSpecies, 0.0);
+
+  su2double rho = 0.0;
+
+  for (unsigned short s = 0; s < nSpecies; ++s) {
+
+    local_rhos[s] = V[s];
+
+    if (!std::isfinite(local_rhos[s]) ||
+        local_rhos[s] < 0.0) {
+
+      SU2_MPI::Error(
+          "REV29D3A: invalid species density.",
+          CURRENT_FUNCTION);
+    }
+
+    rho += local_rhos[s];
+  }
+
+  const su2double Th = V[IT];
+  const su2double Tv = V[ITV];
+
+  if (!std::isfinite(rho) || !(rho > 0.0) ||
+      !std::isfinite(Th)  || !(Th > 0.0) ||
+      !std::isfinite(Tv)  || !(Tv > 0.0)) {
+
+    SU2_MPI::Error(
+        "REV29D3A: invalid thermodynamic state.",
+        CURRENT_FUNCTION);
+  }
+
+  /*--- Synchronize Mutation++ thermodynamic state ---*/
+
+  SetTDStateRhosTTv(local_rhos, Th, Tv);
+
+  /*--- Retrieve species energies and heat capacities ---*/
+
+  mix->getEnergiesMass(es.data());
+  mix->getCvsMass(Cv_ks.data());
+
+  su2double B    = 0.0;
+  su2double Ctr  = 0.0;
+  su2double Cve  = 0.0;
+  su2double vel2 = 0.0;
+
+  /*--- Mixture thermodynamic coefficients ---*/
+
+  for (unsigned short s = 0; s < nSpecies; ++s) {
+
+    const su2double Rs = Ru / MolarMass[s];
+
+    B   += local_rhos[s] * Rs;
+    Ctr += local_rhos[s] * Cv_ks[s];
+    Cve += local_rhos[s] * Cv_ks[nSpecies+s];
+  }
+
+  /*--- Velocity squared ---*/
+
+  for (unsigned short d = 0; d < nDim; ++d) {
+
+    const su2double ud = V[IV+d];
+
+    vel2 += ud*ud;
+  }
+
+  /*--- Thermodynamic admissibility ---*/
+
+  if (!std::isfinite(B)    || !(B > 0.0)   ||
+      !std::isfinite(Ctr)  || !(Ctr > 0.0) ||
+      !std::isfinite(Cve)  || !(Cve > 0.0) ||
+      !std::isfinite(vel2)) {
+
+    SU2_MPI::Error(
+        "REV29D3A: invalid thermodynamic coefficients.",
+        CURRENT_FUNCTION);
+  }
+
+  /*--- Species density derivatives ---*/
+
+  for (unsigned short s = 0; s < nSpecies; ++s) {
+
+    const su2double Rs = Ru / MolarMass[s];
+
+    const su2double e_ve = es[nSpecies+s];
+    const su2double e_tr = es[s] - e_ve;
+
+    val_dTdU[s] =
+        (0.5*vel2 - e_tr) / Ctr;
+
+    val_dTvedU[s] =
+        -e_ve / Cve;
+
+    val_dPdU[s] =
+        Rs*Th + B*val_dTdU[s];
+  }
+
+  /*--- Momentum derivatives ---*/
+
+  for (unsigned short d = 0; d < nDim; ++d) {
+
+    const unsigned short j = nSpecies+d;
+
+    val_dTdU[j] =
+        -V[IV+d] / Ctr;
+
+    val_dTvedU[j] = 0.0;
+
+    val_dPdU[j] =
+        B*val_dTdU[j];
+  }
+
+  /*--- Total energy derivatives ---*/
+
+  val_dTdU[IE]   = 1.0 / Ctr;
+  val_dTvedU[IE] = 0.0;
+  val_dPdU[IE]   = B / Ctr;
+
+  /*--- Vibrational-electronic energy derivatives ---*/
+
+  val_dTdU[IVE]   = -1.0 / Ctr;
+  val_dTvedU[IVE] =  1.0 / Cve;
+  val_dPdU[IVE]   = -B / Ctr;
+
+  /*--- Final finite-value verification ---*/
+
+  for (unsigned short j = 0; j < IVE+1; ++j) {
+
+    if (!std::isfinite(val_dPdU[j])   ||
+        !std::isfinite(val_dTdU[j])   ||
+        !std::isfinite(val_dTvedU[j])) {
+
+      SU2_MPI::Error(
+          "REV29D3A: non-finite thermodynamic derivative.",
+          CURRENT_FUNCTION);
+    }
+  }
 }
 
 
