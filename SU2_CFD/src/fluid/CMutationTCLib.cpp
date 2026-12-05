@@ -416,6 +416,230 @@ void CMutationTCLib::ValidateThermoDerivatives_REV29D3B(
 
   CMutationTCLib test(config, nDim);
 
+  /*--- REV29D3B3:
+    Direct species energy / heat-capacity consistency.
+    No conservative-to-primitive energy inversion.
+  ---*/
+
+  {
+    const su2double states[][2] = {
+        {300.0,     300.0},
+        {1000.0,   1000.0},
+        {3000.0,   3000.0},
+        {5000.0,   7000.0},
+        {8000.0,  10000.0},
+        {12000.0, 15000.0},
+        {8000.0,   3000.0},
+        {12000.0,  6000.0}
+    };
+
+    const su2double factors[] = {
+        1.0e-3, 1.0e-4, 1.0e-5
+    };
+
+    const char* species_names[] = {
+        "Ar", "H2", "H"
+    };
+
+    vector<su2double> rs(nSpecies, 0.0);
+
+    rs[0] = 1.35;
+    rs[1] = 0.0135;
+    rs[2] = 1.0e-6;
+
+    unsigned long count = 0;
+    unsigned long invalid = 0;
+
+    const auto old_prec = std::cout.precision();
+    std::cout.precision(16);
+
+    auto energiesAt =
+        [&](su2double Th, su2double Tv)
+        -> vector<su2double> {
+
+      test.SetTDStateRhosTTv(rs, Th, Tv);
+
+      vector<su2double> e(2*nSpecies, 0.0);
+
+      test.mix->getEnergiesMass(e.data());
+
+      return e;
+    };
+
+    for (unsigned short c = 0; c < 8; ++c) {
+
+      const su2double Th = states[c][0];
+      const su2double Tv = states[c][1];
+
+      test.SetTDStateRhosTTv(rs, Th, Tv);
+
+      vector<su2double> cv(2*nSpecies, 0.0);
+
+      test.mix->getCvsMass(cv.data());
+
+      su2double Ctr = 0.0;
+      su2double Cve = 0.0;
+
+      for (unsigned short j = 0;
+           j < nSpecies; ++j) {
+
+        Ctr += rs[j]*cv[j];
+        Cve += rs[j]*cv[nSpecies+j];
+      }
+
+      std::cout
+          << "[REV29D3B3_CASE]"
+          << " Case=" << c+1
+          << " Th=" << Th
+          << " Tve=" << Tv
+          << " Ctr=" << Ctr
+          << " Cve=" << Cve
+          << std::endl;
+
+      for (const auto factor : factors) {
+
+        const su2double dh = factor*Th;
+        const su2double dv = factor*Tv;
+
+        const auto ehp = energiesAt(Th+dh, Tv);
+        const auto ehm = energiesAt(Th-dh, Tv);
+
+        const auto evp = energiesAt(Th, Tv+dv);
+        const auto evm = energiesAt(Th, Tv-dv);
+
+        su2double CtrFD = 0.0;
+        su2double CveFD = 0.0;
+
+        su2double CrossVE = 0.0;
+        su2double CrossTR = 0.0;
+
+        for (unsigned short j = 0;
+             j < nSpecies; ++j) {
+
+          const unsigned short v = nSpecies+j;
+
+          const su2double dtr_dTh =
+              ((ehp[j]-ehp[v]) -
+               (ehm[j]-ehm[v]))/(2.0*dh);
+
+          const su2double dve_dTv =
+              (evp[v]-evm[v])/(2.0*dv);
+
+          const su2double dve_dTh =
+              (ehp[v]-ehm[v])/(2.0*dh);
+
+          const su2double dtr_dTv =
+              ((evp[j]-evp[v]) -
+               (evm[j]-evm[v]))/(2.0*dv);
+
+          const su2double a[] = {
+              cv[j], cv[v], 0.0, 0.0
+          };
+
+          const su2double b[] = {
+              dtr_dTh, dve_dTv,
+              dve_dTh, dtr_dTv
+          };
+
+          const char* quantity[] = {
+              "detr_dTh",
+              "deve_dTv",
+              "deve_dTh",
+              "detr_dTv"
+          };
+
+          CtrFD += rs[j]*dtr_dTh;
+          CveFD += rs[j]*dve_dTv;
+
+          CrossVE += rs[j]*dve_dTh;
+          CrossTR += rs[j]*dtr_dTv;
+
+          for (unsigned short k = 0;
+               k < 4; ++k) {
+
+            const su2double absErr =
+                std::abs(a[k]-b[k]);
+
+            const su2double scale =
+                std::max(
+                    std::max(
+                        std::abs(a[k]),
+                        std::abs(b[k])),
+                    su2double(1.0e-30));
+
+            const su2double relErr =
+                absErr/scale;
+
+            const bool finite =
+                std::isfinite(a[k]) &&
+                std::isfinite(b[k]) &&
+                std::isfinite(relErr);
+
+            ++count;
+
+            if (!finite) ++invalid;
+
+            std::cout
+                << "[REV29D3B3_SPECIES]"
+                << " Case=" << c+1
+                << " Species=" << species_names[j]
+                << " Quantity=" << quantity[k]
+                << " Factor=" << factor
+                << " Analytic=" << a[k]
+                << " Numerical=" << b[k]
+                << " AbsError=" << absErr
+                << " RelError=" << relErr
+                << " Finite=" << finite
+                << std::endl;
+          }
+        }
+
+        const su2double relCtr =
+            std::abs(Ctr-CtrFD) /
+            std::max(
+                std::max(
+                    std::abs(Ctr),
+                    std::abs(CtrFD)),
+                su2double(1.0e-30));
+
+        const su2double relCve =
+            std::abs(Cve-CveFD) /
+            std::max(
+                std::max(
+                    std::abs(Cve),
+                    std::abs(CveFD)),
+                su2double(1.0e-30));
+
+        std::cout
+            << "[REV29D3B3_MIXTURE]"
+            << " Case=" << c+1
+            << " Factor=" << factor
+            << " Ctr=" << Ctr
+            << " CtrFD=" << CtrFD
+            << " Cve=" << Cve
+            << " CveFD=" << CveFD
+            << " RelCtr=" << relCtr
+            << " RelCve=" << relCve
+            << " CrossVE=" << CrossVE
+            << " CrossTR=" << CrossTR
+            << std::endl;
+      }
+
+      test.SetTDStateRhosTTv(rs, Th, Tv);
+    }
+
+    std::cout
+        << "[REV29D3B3_COMPLETE]"
+        << " Expected=288"
+        << " Comparisons=" << count
+        << " Invalid=" << invalid
+        << std::endl;
+
+    std::cout.precision(old_prec);
+  }
+
+
+
   const unsigned short nv = nSpecies+nDim+2;
   const unsigned short iE = nSpecies+nDim;
   const unsigned short iVE = iE+1;
