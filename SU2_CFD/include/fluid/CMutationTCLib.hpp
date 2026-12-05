@@ -101,6 +101,10 @@ public:
       su2double* val_dTdU,
       su2double* val_dTvedU);
 
+  /*--- REV29D3B: independent thermodynamic Jacobian test ---*/
+  void ValidateThermoDerivatives_REV29D3B(
+      const CConfig* config);
+
   /*--- REV21A: independent finite-difference test ---*/
   void ValidatePressureDerivatives_REV21A(
       const CConfig* config);

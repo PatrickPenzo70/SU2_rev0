@@ -1,3 +1,5 @@
+#include <string>
+#include <cstdlib>
 #include <iostream>
 /*!
  * \file msw.cpp
@@ -180,6 +182,22 @@ CNumerics::ResidualType<> CUpwMSW_NEMO::ComputeResidual(const CConfig *config) {
     if (!rev21a_done) {
       rev21a_done = true;
       mpp->ValidatePressureDerivatives_REV21A(config);
+    }
+
+    /*--- REV29D3B: optional thermodynamic validation ---*/
+
+    static bool rev29d3b_done = false;
+
+    const char* rev29d3b_env =
+        std::getenv("SU2_REV29D3_THERMO");
+
+    if (!rev29d3b_done &&
+        rev29d3b_env &&
+        std::string(rev29d3b_env) == "1") {
+
+      rev29d3b_done = true;
+
+      mpp->ValidateThermoDerivatives_REV29D3B(config);
     }
 
     /*--- REV23C: consistent intermediate states ---*/

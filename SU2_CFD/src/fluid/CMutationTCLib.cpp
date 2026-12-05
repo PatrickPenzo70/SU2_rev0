@@ -401,6 +401,259 @@ void CMutationTCLib::ComputeThermoDerivatives_MPP_Neutral(
 
 /*--- REV21A: independent finite-difference validation ---*/
 
+
+/*--- REV29D3B: independent thermodynamic Jacobian test ---*/
+
+void CMutationTCLib::ValidateThermoDerivatives_REV29D3B(
+    const CConfig* config) {
+
+  if (ionization || nEl != 0 ||
+      nSpecies != 3 || nDim != 2 || nEnergyEq != 2) {
+    std::cout << "[REV29D3B_SKIP] Unsupported mixture"
+              << std::endl;
+    return;
+  }
+
+  CMutationTCLib test(config, nDim);
+
+  const unsigned short nv = nSpecies+nDim+2;
+  const unsigned short iE = nSpecies+nDim;
+  const unsigned short iVE = iE+1;
+
+  const su2double cases[][2] = {
+      {300.0,     300.0},
+      {1000.0,   1000.0},
+      {3000.0,   3000.0},
+      {5000.0,   7000.0},
+      {8000.0,  10000.0},
+      {12000.0, 15000.0},
+      {8000.0,   3000.0},
+      {12000.0,  6000.0}
+  };
+
+  const su2double factors[] = {
+      1.0e-3, 1.0e-4, 1.0e-5
+  };
+
+  const char* names[] = {
+      "rho_Ar", "rho_H2", "rho_H",
+      "rho_uz", "rho_ur", "rho_E", "rho_Eve"
+  };
+
+  const char* quantities[] = {
+      "Pressure", "Th", "Tve"
+  };
+
+  unsigned long comparisons = 0;
+  unsigned long invalid = 0;
+  unsigned long skipped = 0;
+
+  const auto old_precision = std::cout.precision();
+  std::cout.precision(16);
+
+  for (unsigned short icase = 0; icase < 8; ++icase) {
+
+    const su2double Th = cases[icase][0];
+    const su2double Tv = cases[icase][1];
+
+    vector<su2double> rs(nSpecies, 0.0);
+
+    rs[0] = 1.35;
+    rs[1] = 0.0135;
+    rs[2] = 1.0e-6;
+
+    const su2double rho = rs[0]+rs[1]+rs[2];
+
+    const su2double uz = 10.0;
+    const su2double ur = 2.0;
+
+    test.SetTDStateRhosTTv(rs, Th, Tv);
+
+    const auto emix = test.ComputeMixtureEnergies();
+
+    vector<su2double> U(nv, 0.0);
+    vector<su2double> V(nSpecies+nDim+8, 0.0);
+
+    vector<su2double> dp(nv, 0.0);
+    vector<su2double> dt(nv, 0.0);
+    vector<su2double> dtv(nv, 0.0);
+
+    for (unsigned short s = 0; s < nSpecies; ++s) {
+      U[s] = rs[s];
+      V[s] = rs[s];
+    }
+
+    U[nSpecies]   = rho*uz;
+    U[nSpecies+1] = rho*ur;
+
+    U[iE] = rho*(emix[0]+0.5*(uz*uz+ur*ur));
+    U[iVE] = rho*emix[1];
+
+    V[nSpecies]   = Th;
+    V[nSpecies+1] = Tv;
+    V[nSpecies+2] = uz;
+    V[nSpecies+3] = ur;
+
+    test.ComputeThermoDerivatives_MPP_Neutral(
+        V.data(), dp.data(), dt.data(), dtv.data());
+
+    const su2double p0 = test.ComputePressure();
+
+    const su2double Ctr = test.ComputerhoCvtr();
+    const su2double Cve = test.ComputerhoCvve();
+
+    auto thermoFromU =
+        [&](const vector<su2double>& Q)
+        -> vector<su2double> {
+
+      vector<su2double> r(nSpecies, 0.0);
+      su2double density = 0.0;
+
+      for (unsigned short s = 0; s < nSpecies; ++s) {
+        r[s] = Q[s];
+        density += r[s];
+      }
+
+      su2double momentum2 = 0.0;
+
+      for (unsigned short d = 0; d < nDim; ++d)
+        momentum2 += Q[nSpecies+d]*Q[nSpecies+d];
+
+      const su2double kinetic =
+          0.5*momentum2/density;
+
+      test.SetTDStateRhosTTv(rs, Th, Tv);
+
+      const auto temps = test.ComputeTemperatures(
+          r, Q[iE], Q[iVE], kinetic, Tv);
+
+      test.SetTDStateRhosTTv(
+          r, temps[0], temps[1]);
+
+      return {
+          test.ComputePressure(),
+          temps[0],
+          temps[1]
+      };
+    };
+
+    const auto base = thermoFromU(U);
+
+    std::cout
+        << "[REV29D3B_CASE]"
+        << " Case=" << icase+1
+        << " Th=" << Th
+        << " Tve=" << Tv
+        << " rho=" << rho
+        << " Pressure=" << p0
+        << " Ctr=" << Ctr
+        << " Cve=" << Cve
+        << " rhoE=" << U[iE]
+        << " rhoEve=" << U[iVE]
+        << " P_reconstructed=" << base[0]
+        << " Th_reconstructed=" << base[1]
+        << " Tve_reconstructed=" << base[2]
+        << std::endl;
+
+    for (unsigned short j = 0; j < nv; ++j) {
+
+      for (const auto factor : factors) {
+
+        su2double scale = fabs(U[j]);
+
+        if (j >= nSpecies && j < iE)
+          scale = std::max(scale, rho);
+
+        if (j == iE)
+          scale = std::max(scale, fabs(p0));
+
+        const su2double delta = factor*scale;
+
+        if (!(delta > 0.0) ||
+            !std::isfinite(delta)) {
+
+          skipped += 3;
+
+          std::cout
+              << "[REV29D3B_SKIP]"
+              << " Case=" << icase+1
+              << " Variable=" << names[j]
+              << " Factor=" << factor
+              << std::endl;
+
+          continue;
+        }
+
+        vector<su2double> Up = U;
+        vector<su2double> Um = U;
+
+        Up[j] += delta;
+        Um[j] -= delta;
+
+        const auto plus = thermoFromU(Up);
+        const auto minus = thermoFromU(Um);
+
+        const su2double analytical[] = {
+            dp[j], dt[j], dtv[j]
+        };
+
+        for (unsigned short k = 0; k < 3; ++k) {
+
+          const su2double numerical =
+              (plus[k]-minus[k])/(2.0*delta);
+
+          const su2double abs_error =
+              fabs(numerical-analytical[k]);
+
+          const su2double denominator =
+              std::max(
+                  std::max(fabs(numerical),
+                           fabs(analytical[k])),
+                  su2double(1.0e-30));
+
+          const su2double rel_error =
+              abs_error/denominator;
+
+          const bool finite =
+              std::isfinite(numerical) &&
+              std::isfinite(analytical[k]) &&
+              std::isfinite(rel_error);
+
+          ++comparisons;
+
+          if (!finite) ++invalid;
+
+          std::cout
+              << "[REV29D3B_FD]"
+              << " Case=" << icase+1
+              << " Quantity=" << quantities[k]
+              << " Variable=" << names[j]
+              << " Factor=" << factor
+              << " Delta=" << delta
+              << " Analytic=" << analytical[k]
+              << " Numerical=" << numerical
+              << " Plus=" << plus[k]
+              << " Minus=" << minus[k]
+              << " AbsError=" << abs_error
+              << " RelError=" << rel_error
+              << " Finite=" << finite
+              << std::endl;
+        }
+      }
+    }
+  }
+
+  std::cout
+      << "[REV29D3B_COMPLETE]"
+      << " Expected=504"
+      << " Comparisons=" << comparisons
+      << " Invalid=" << invalid
+      << " Skipped=" << skipped
+      << std::endl;
+
+  std::cout.precision(old_precision);
+}
+
 void CMutationTCLib::ValidatePressureDerivatives_REV21A(
     const CConfig* config) {
 

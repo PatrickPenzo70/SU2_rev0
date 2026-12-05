@@ -235,6 +235,9 @@ public:
    * \brief Compute rhoCvtr.
    */
   inline su2double ComputerhoCvtr() {
+    /*--- REV29D3B1: refresh species TR heat capacities ---*/
+    GetSpeciesCvTraRot();
+
     rhoCvtr = 0.0;
     for (iSpecies = 0; iSpecies < nHeavy; iSpecies++)
       rhoCvtr += rhos[iSpecies]*Cvtrs[iSpecies];
