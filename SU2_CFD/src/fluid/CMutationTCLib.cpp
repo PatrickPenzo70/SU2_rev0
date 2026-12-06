@@ -655,7 +655,14 @@ void CMutationTCLib::ValidateThermoDerivatives_REV29D3B(
       {12000.0,  6000.0}
   };
 
+  /*--- REV29D3B6B1:
+    Extended conservative perturbation sweep.
+    Diagnostic only.
+  ---*/
+
   const su2double factors[] = {
+      5.0e-1, 2.0e-1, 1.0e-1,
+      5.0e-2, 1.0e-2,
       1.0e-3, 1.0e-4, 1.0e-5
   };
 
@@ -725,6 +732,195 @@ void CMutationTCLib::ValidateThermoDerivatives_REV29D3B(
 
     const su2double Ctr = test.ComputerhoCvtr();
     const su2double Cve = test.ComputerhoCvve();
+
+
+    /*--- REV29D3B6B2:
+      Thermodynamic residual Jacobian validation.
+      Direct species energy differences.
+      No energy inversion.
+    ---*/
+
+    {
+      const su2double residual_factors[] = {
+          1.0e-3, 1.0e-4, 1.0e-5
+      };
+
+      auto directEnergies =
+          [&](su2double th, su2double tv)
+          -> vector<su2double> {
+
+        test.SetTDStateRhosTTv(rs, th, tv);
+
+        vector<su2double> e(2*nSpecies, 0.0);
+
+        test.mix->getEnergiesMass(e.data());
+
+        return e;
+      };
+
+      const auto e0 = directEnergies(Th, Tv);
+
+      su2double Bgas = 0.0;
+
+      for (unsigned short j = 0;
+           j < nSpecies; ++j) {
+
+        Bgas += rs[j] *
+                (test.Ru/test.MolarMass[j]);
+      }
+
+      const su2double vel2 = uz*uz + ur*ur;
+
+      for (const auto f : residual_factors) {
+
+        const su2double dh = f*Th;
+        const su2double dv = f*Tv;
+
+        const auto ehp = directEnergies(Th+dh, Tv);
+        const auto ehm = directEnergies(Th-dh, Tv);
+
+        const auto evp = directEnergies(Th, Tv+dv);
+        const auto evm = directEnergies(Th, Tv-dv);
+
+        su2double CtrFD = 0.0;
+        su2double CveFD = 0.0;
+
+        su2double CrossTR = 0.0;
+        su2double CrossVE = 0.0;
+
+        for (unsigned short j = 0;
+             j < nSpecies; ++j) {
+
+          const unsigned short v = nSpecies+j;
+
+          CtrFD += rs[j] *
+              ((ehp[j]-ehp[v]) -
+               (ehm[j]-ehm[v]))/(2.0*dh);
+
+          CveFD += rs[j] *
+              (evp[v]-evm[v])/(2.0*dv);
+
+          CrossTR += rs[j] *
+              ((evp[j]-evp[v]) -
+               (evm[j]-evm[v]))/(2.0*dv);
+
+          CrossVE += rs[j] *
+              (ehp[v]-ehm[v])/(2.0*dh);
+        }
+
+        std::cout
+            << "[REV29D3B6B2_COEFF]"
+            << " Case=" << icase+1
+            << " Factor=" << f
+            << " B=" << Bgas
+            << " CtrFD=" << CtrFD
+            << " CveFD=" << CveFD
+            << " CrossTR=" << CrossTR
+            << " CrossVE=" << CrossVE
+            << std::endl;
+
+        for (unsigned short j = 0;
+             j < nv; ++j) {
+
+          su2double Dp  = 0.0;
+          su2double Dtr = 0.0;
+          su2double Dve = 0.0;
+
+          if (j < nSpecies) {
+
+            const su2double Rs =
+                test.Ru/test.MolarMass[j];
+
+            const su2double eve =
+                e0[nSpecies+j];
+
+            const su2double etr =
+                e0[j]-eve;
+
+            Dp  = -Rs*Th;
+            Dtr = etr-0.5*vel2;
+            Dve = eve;
+
+          } else if (j < iE) {
+
+            Dtr = U[j]/rho;
+
+          } else if (j == iE) {
+
+            Dtr = -1.0;
+
+          } else if (j == iVE) {
+
+            Dtr = 1.0;
+            Dve = -1.0;
+          }
+
+          const su2double t0[] = {
+              dp[j],
+              CtrFD*dt[j],
+              CveFD*dtv[j]
+          };
+
+          const su2double t1[] = {
+              -Bgas*dt[j],
+              CrossTR*dtv[j],
+              CrossVE*dt[j]
+          };
+
+          const su2double d[] = {
+              Dp, Dtr, Dve
+          };
+
+          const char* residual_names[] = {
+              "Pressure", "TR", "VE"
+          };
+
+          for (unsigned short k = 0;
+               k < 3; ++k) {
+
+            const su2double residual =
+                t0[k]+t1[k]+d[k];
+
+            const su2double scale =
+                std::abs(t0[k]) +
+                std::abs(t1[k]) +
+                std::abs(d[k]);
+
+            const su2double normalized =
+                std::abs(residual) /
+                std::max(scale, su2double(1.0e-300));
+
+            const bool finite =
+                std::isfinite(residual) &&
+                std::isfinite(normalized) &&
+                std::isfinite(scale) &&
+                std::isfinite(CtrFD) &&
+                std::isfinite(CveFD) &&
+                CtrFD > 0.0 &&
+                CveFD > 0.0;
+
+            std::cout
+                << "[REV29D3B6B2_RESIDUAL]"
+                << " Case=" << icase+1
+                << " Equation=" << residual_names[k]
+                << " Variable=" << names[j]
+                << " Factor=" << f
+                << " Term0=" << t0[k]
+                << " Term1=" << t1[k]
+                << " D=" << d[k]
+                << " Residual=" << residual
+                << " Scale=" << scale
+                << " Normalized=" << normalized
+                << " Finite=" << finite
+                << std::endl;
+          }
+        }
+      }
+
+      /*--- Restore original diagnostic state ---*/
+
+      test.SetTDStateRhosTTv(rs, Th, Tv);
+    }
 
     auto thermoFromU =
         [&](const vector<su2double>& Q)
@@ -869,7 +1065,7 @@ void CMutationTCLib::ValidateThermoDerivatives_REV29D3B(
 
   std::cout
       << "[REV29D3B_COMPLETE]"
-      << " Expected=504"
+      << " Expected=1344"
       << " Comparisons=" << comparisons
       << " Invalid=" << invalid
       << " Skipped=" << skipped
