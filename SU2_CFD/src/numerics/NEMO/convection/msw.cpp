@@ -1,5 +1,25 @@
-#include <string>
+
 #include <cstdlib>
+/*--- REV29D3B5C1A: optional benchmark mode ---*/
+
+namespace {
+
+bool REV29BenchmarkMode() {
+    static const bool enabled = []() {
+        const char* value =
+            std::getenv("SU2_BENCHMARK_MODE");
+
+        return value &&
+               value[0] == '1' &&
+               value[1] == '\0';
+    }();
+
+    return enabled;
+}
+
+} // namespace
+
+#include <string>
 #include <iostream>
 /*!
  * \file msw.cpp
@@ -179,7 +199,7 @@ CNumerics::ResidualType<> CUpwMSW_NEMO::ComputeResidual(const CConfig *config) {
 
     static bool rev21a_done = false;
 
-    if (!rev21a_done) {
+    if (!REV29BenchmarkMode() && !rev21a_done) {
       rev21a_done = true;
       mpp->ValidatePressureDerivatives_REV21A(config);
     }
@@ -191,7 +211,8 @@ CNumerics::ResidualType<> CUpwMSW_NEMO::ComputeResidual(const CConfig *config) {
     const char* rev29d3b_env =
         std::getenv("SU2_REV29D3_THERMO");
 
-    if (!rev29d3b_done &&
+    if (!REV29BenchmarkMode() &&
+        !rev29d3b_done &&
         rev29d3b_env &&
         std::string(rev29d3b_env) == "1") {
 

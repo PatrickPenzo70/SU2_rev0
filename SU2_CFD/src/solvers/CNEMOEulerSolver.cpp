@@ -1,6 +1,26 @@
+
+#include <cstdlib>
+/*--- REV29D3B5C1A: optional benchmark mode ---*/
+
+namespace {
+
+bool REV29BenchmarkMode() {
+    static const bool enabled = []() {
+        const char* value =
+            std::getenv("SU2_BENCHMARK_MODE");
+
+        return value &&
+               value[0] == '1' &&
+               value[1] == '\0';
+    }();
+
+    return enabled;
+}
+
+} // namespace
+
 #include <fstream>
 #include "../../include/numerics/NEMO/CAxisymmetricStress.hpp"
-#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <set>
@@ -1556,6 +1576,7 @@ void CNEMOEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_con
   unsigned long rev27aEdges = 0;
 
   const bool rev27aEnabled =
+      !REV29BenchmarkMode() &&
       config->GetAxisymmetric() &&
       config->GetKind_Upwind_Flow() == UPWIND::MSW &&
       !muscl &&
@@ -1565,6 +1586,7 @@ void CNEMOEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_con
 
 
   const bool rev17gSerial =
+      !REV29BenchmarkMode() &&
       config->GetAxisymmetric() &&
       SU2_MPI::GetSize() == 1 &&
       omp_get_max_threads() == 1;
@@ -1573,6 +1595,7 @@ void CNEMOEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_con
   /*--- REV28D_PHYSICAL_FLUX ---*/
 
   const bool rev28dEnabled =
+      !REV29BenchmarkMode() &&
       AxisGeoLoaded &&
       std::getenv("SU2_REV28D_FLUX") != nullptr;
 
@@ -3132,7 +3155,9 @@ void CNEMOEulerSolver::Source_Residual(CGeometry *geometry, CSolver **solver_con
 
       /*--- Apply the update to the linear system ---*/
       if (!err) {
-        if (SU2_MPI::GetSize() == 1 && omp_get_max_threads() == 1) {
+        if (!REV29BenchmarkMode() &&
+            SU2_MPI::GetSize() == 1 &&
+            omp_get_max_threads() == 1) {
           su2double localMass = 0.0;
 
           for (unsigned short iSpecies = 0;
@@ -3338,7 +3363,8 @@ void CNEMOEulerSolver::Source_Residual(CGeometry *geometry, CSolver **solver_con
 
 
   /*--- REV17B_AXISYM_MASS: diagnostic only. ---*/
-  if (axisymm && SU2_MPI::GetSize() == 1 &&
+  if (!REV29BenchmarkMode() &&
+      axisymm && SU2_MPI::GetSize() == 1 &&
       omp_get_max_threads() == 1) {
     std::cout << "[REV17B_AXISYM_MASS]"
               << " Sum=" << rev17bAxisMassSum
@@ -3445,7 +3471,8 @@ void CNEMOEulerSolver::ExplicitRK_Iteration(CGeometry *geometry, CSolver **solve
 
   /*--- REV17A: diagnostic of assembled species mass residuals.
         Initial serial test; no changes to the numerical solution. ---*/
-  if (iRKStep == 0 && SU2_MPI::GetSize() == 1) {
+  if (!REV29BenchmarkMode() &&
+      iRKStep == 0 && SU2_MPI::GetSize() == 1) {
 
     su2double massResidualSum = 0.0;
     su2double massResidualAbs = 0.0;
@@ -3482,7 +3509,8 @@ void CNEMOEulerSolver::ExplicitRK_Iteration(CGeometry *geometry, CSolver **solve
   }
 
   /*--- REV17G: weighted total mass residual ---*/
-  if (config->GetAxisymmetric() &&
+  if (!REV29BenchmarkMode() &&
+      config->GetAxisymmetric() &&
       SU2_MPI::GetSize() == 1 &&
       omp_get_max_threads() == 1) {
 
@@ -4846,7 +4874,11 @@ void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container
   /*--- OUTLET_MASS_FLOW_DIAGNOSTIC ---*/
   /*--- REV28F3_OUTLET: physical boundary diagnostic ---*/
 
+  /*--- REV29D3B5C1B: boundary diagnostics ---*/
+  const bool boundaryDiagnostics = !REV29BenchmarkMode();
+
   const bool rev28f3Enabled =
+      boundaryDiagnostics &&
       AxisGeoLoaded &&
       std::getenv("SU2_REV28F_OUTLET") != nullptr &&
       Marker_Tag == "OUTFLOW";
@@ -4969,17 +5001,20 @@ void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container
 
       const su2double machNormal = Vn / SoundSpeed;
 
-      if (Pressure < pressureMin)
-        pressureMin = Pressure;
+      if (boundaryDiagnostics) {
+        if (Pressure < pressureMin)
+          pressureMin = Pressure;
 
-      if (Pressure > pressureMax)
-        pressureMax = Pressure;
+        if (Pressure > pressureMax)
+          pressureMax = Pressure;
 
-      if (machNormal < machNormalMin)
-        machNormalMin = machNormal;
+        if (machNormal < machNormalMin)
+          machNormalMin = machNormal;
 
-      if (machNormal > machNormalMax)
-        machNormalMax = machNormal;
+        if (machNormal > machNormalMax)
+          machNormalMax = machNormal;
+
+      }
 
       /*--- Compute Species Concentrations ---*/
       for (auto iSpecies = 0ul; iSpecies<nSpecies;iSpecies++){
@@ -5072,7 +5107,8 @@ void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container
         if (localEosError > eosErrorMax)
           eosErrorMax = localEosError;
 
-        if (config->GetInnerIter() < 5 &&
+        if (boundaryDiagnostics &&
+            config->GetInnerIter() < 5 &&
                iVertex == 0 &&
                rank == MASTER_NODE) {
             cout << "[OUTLET_EOS_CHECK] "
@@ -5125,71 +5161,74 @@ void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container
       auto residual = conv_numerics->ComputeResidual(config);
       LinSysRes.AddBlock(iPoint, residual);
 
-      /*--- OUTLET_MASS_FLOW_DIAGNOSTIC: convective flux ---*/
+      if (boundaryDiagnostics) {
+        /*--- OUTLET_MASS_FLOW_DIAGNOSTIC: convective flux ---*/
 
-      const su2double radius =
-          geometry->nodes->GetCoord(iPoint, 1);
+        const su2double radius =
+            geometry->nodes->GetCoord(iPoint, 1);
 
-      su2double axiFactor = 1.0;
+        su2double axiFactor = 1.0;
 
-      if (config->GetAxisymmetric()) {
+        if (config->GetAxisymmetric()) {
 
-        if (radius > EPS) {
-          axiFactor = 2.0 * PI_NUMBER * radius;
-        } else {
-          axiFactor = 0.0;
+          if (radius > EPS) {
+            axiFactor = 2.0 * PI_NUMBER * radius;
+          } else {
+            axiFactor = 0.0;
 
-          for (const auto jPoint :
-               geometry->nodes->GetPoints(iPoint)) {
+            for (const auto jPoint :
+                 geometry->nodes->GetPoints(iPoint)) {
 
-            if (geometry->nodes->GetVertex(jPoint, val_marker) >= 0) {
-              axiFactor =
-                  PI_NUMBER * geometry->nodes->GetCoord(jPoint, 1);
-              break;
+              if (geometry->nodes->GetVertex(jPoint, val_marker) >= 0) {
+                axiFactor =
+                    PI_NUMBER * geometry->nodes->GetCoord(jPoint, 1);
+                break;
+              }
             }
           }
         }
+
+        const su2double physicalArea = axiFactor * Area;
+
+        outletAreaSum += physicalArea;
+
+        if (Vn < 0.0)
+          backflowAreaSum += physicalArea;
+
+        if (localEosChecked) {
+          eosErrorAreaSum += localEosError * physicalArea;
+          eosAreaSum += physicalArea;
+        }
+
+        su2double massFluxNumerical = 0.0;
+
+        for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
+          massFluxNumerical += residual[iSpecies];
+          rev17fOutlet2D += massFluxNumerical;
+
+        massFlowNumericalOutlet +=
+            axiFactor * massFluxNumerical;
+
+        const su2double localMassFlow =
+            axiFactor * massFluxNumerical;
+
+        if (localMassFlow < 0.0)
+          backflowMass -= localMassFlow;
+        else
+          outflowMass += localMassFlow;
+
+        su2double nodalNormalVelocity = 0.0;
+
+        for (auto iDim = 0ul; iDim < nDim; iDim++)
+          nodalNormalVelocity +=
+              nodes->GetVelocity(iPoint, iDim) * Normal[iDim];
+
+        massFlowNodalOutlet +=
+            axiFactor * nodes->GetDensity(iPoint)
+            * nodalNormalVelocity;
+
+
       }
-
-      const su2double physicalArea = axiFactor * Area;
-
-      outletAreaSum += physicalArea;
-
-      if (Vn < 0.0)
-        backflowAreaSum += physicalArea;
-
-      if (localEosChecked) {
-        eosErrorAreaSum += localEosError * physicalArea;
-        eosAreaSum += physicalArea;
-      }
-
-      su2double massFluxNumerical = 0.0;
-
-      for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++)
-        massFluxNumerical += residual[iSpecies];
-        rev17fOutlet2D += massFluxNumerical;
-
-      massFlowNumericalOutlet +=
-          axiFactor * massFluxNumerical;
-
-      const su2double localMassFlow =
-          axiFactor * massFluxNumerical;
-
-      if (localMassFlow < 0.0)
-        backflowMass -= localMassFlow;
-      else
-        outflowMass += localMassFlow;
-
-      su2double nodalNormalVelocity = 0.0;
-
-      for (auto iDim = 0ul; iDim < nDim; iDim++)
-        nodalNormalVelocity +=
-            nodes->GetVelocity(iPoint, iDim) * Normal[iDim];
-
-      massFlowNodalOutlet +=
-          axiFactor * nodes->GetDensity(iPoint)
-          * nodalNormalVelocity;
-
 
       /*--- Jacobian contribution for implicit integration ---*/
       if (implicit)
@@ -5410,60 +5449,63 @@ void CNEMOEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container
       config->GetDensity_Ref() *
       config->GetVelocity_Ref() * 1000.0;
 
-/*--- OUTLET_MASS_FLOW_DIAGNOSTIC ---*/
-    std::cout
-      << "[OUTLET_MASS_FLOW_DIAGNOSTIC]"
-      << " Marker=" << Marker_Tag
-      << " Nodal=" << massFlowNodalOutlet * massFlowScale
-      << " MSW=" << massFlowNumericalOutlet * massFlowScale
-      << " [g/s]" << std::endl;
-
-  /*--- REV17F: unweighted outlet contribution ---*/
-    if (config->GetInnerIter() % 100 == 0 &&
-        SU2_MPI::GetSize() == 1) {
-
-    std::cout
-        << "[REV17F_OUTLET_2D]"
-        << " Iter=" << config->GetInnerIter()
-        << " Sum=" << rev17fOutlet2D
-        << std::endl;
-    }
-  /*--- Print REV16B diagnostics: serial test ---*/
-
-  if (config->GetInnerIter() % 100 == 0 &&
-      rank == MASTER_NODE &&
-      outletAreaSum > 0.0) {
-
-    const su2double eosMean =
-        eosAreaSum > 0.0
-        ? eosErrorAreaSum / eosAreaSum
-        : 0.0;
-
-    const su2double backflowAreaPct =
-        100.0 * backflowAreaSum / outletAreaSum;
-
-    const su2double eosCheckedAreaPct =
-        100.0 * eosAreaSum / outletAreaSum;
-
-    std::cout
-        << "[OUTLET_ADVANCED_REV16B]"
-        << " Iter=" << config->GetInnerIter()
+  if (boundaryDiagnostics) {
+  /*--- OUTLET_MASS_FLOW_DIAGNOSTIC ---*/
+      std::cout
+        << "[OUTLET_MASS_FLOW_DIAGNOSTIC]"
         << " Marker=" << Marker_Tag
-        << " P_internal_min="
-        << pressureMin * config->GetPressure_Ref()
-        << " P_internal_max="
-        << pressureMax * config->GetPressure_Ref()
-        << " EOS_error_max_pct=" << 100.0 * eosErrorMax
-        << " EOS_error_mean_pct=" << 100.0 * eosMean
-        << " EOS_checked_area_pct=" << eosCheckedAreaPct
-        << " Mach_normal_min=" << machNormalMin
-        << " Mach_normal_max=" << machNormalMax
-        << " Backflow_area_pct=" << backflowAreaPct
-        << " Backflow_mass_gs="
-        << backflowMass * massFlowScale
-        << " Outflow_mass_gs="
-        << outflowMass * massFlowScale
-        << std::endl;
+        << " Nodal=" << massFlowNodalOutlet * massFlowScale
+        << " MSW=" << massFlowNumericalOutlet * massFlowScale
+        << " [g/s]" << std::endl;
+
+    /*--- REV17F: unweighted outlet contribution ---*/
+      if (config->GetInnerIter() % 100 == 0 &&
+          SU2_MPI::GetSize() == 1) {
+
+      std::cout
+          << "[REV17F_OUTLET_2D]"
+          << " Iter=" << config->GetInnerIter()
+          << " Sum=" << rev17fOutlet2D
+          << std::endl;
+      }
+    /*--- Print REV16B diagnostics: serial test ---*/
+
+    if (config->GetInnerIter() % 100 == 0 &&
+        rank == MASTER_NODE &&
+        outletAreaSum > 0.0) {
+
+      const su2double eosMean =
+          eosAreaSum > 0.0
+          ? eosErrorAreaSum / eosAreaSum
+          : 0.0;
+
+      const su2double backflowAreaPct =
+          100.0 * backflowAreaSum / outletAreaSum;
+
+      const su2double eosCheckedAreaPct =
+          100.0 * eosAreaSum / outletAreaSum;
+
+      std::cout
+          << "[OUTLET_ADVANCED_REV16B]"
+          << " Iter=" << config->GetInnerIter()
+          << " Marker=" << Marker_Tag
+          << " P_internal_min="
+          << pressureMin * config->GetPressure_Ref()
+          << " P_internal_max="
+          << pressureMax * config->GetPressure_Ref()
+          << " EOS_error_max_pct=" << 100.0 * eosErrorMax
+          << " EOS_error_mean_pct=" << 100.0 * eosMean
+          << " EOS_checked_area_pct=" << eosCheckedAreaPct
+          << " Mach_normal_min=" << machNormalMin
+          << " Mach_normal_max=" << machNormalMax
+          << " Backflow_area_pct=" << backflowAreaPct
+          << " Backflow_mass_gs="
+          << backflowMass * massFlowScale
+          << " Outflow_mass_gs="
+          << outflowMass * massFlowScale
+          << std::endl;
+    }
+
   }
 
   if (rev28f3Enabled) {
@@ -5596,7 +5638,11 @@ void CNEMOEulerSolver::BC_Supersonic_Inlet(
 
   /*--- REV28F2_INLET: physical boundary diagnostic ---*/
 
+  /*--- REV29D3B5C1B: boundary diagnostics ---*/
+  const bool boundaryDiagnostics = !REV29BenchmarkMode();
+
   const bool rev28f2Enabled =
+      boundaryDiagnostics &&
       AxisGeoLoaded &&
       std::getenv("SU2_REV28F_INLET") != nullptr &&
       Marker_Tag == "INFLOW";
@@ -5887,41 +5933,44 @@ void CNEMOEulerSolver::BC_Supersonic_Inlet(
     auto residual = conv_numerics->ComputeResidual(config);
     LinSysRes.AddBlock(iPoint, residual);
 
-    /*--- MASS_FLOW_DIAGNOSTIC: convective species flux ---*/
+    if (boundaryDiagnostics) {
+      /*--- MASS_FLOW_DIAGNOSTIC: convective species flux ---*/
 
-    const su2double radius =
-        geometry->nodes->GetCoord(iPoint, 1);
+      const su2double radius =
+          geometry->nodes->GetCoord(iPoint, 1);
 
-    const su2double axiFactor =
-        config->GetAxisymmetric()
-        ? 2.0 * PI_NUMBER * radius : 1.0;
+      const su2double axiFactor =
+          config->GetAxisymmetric()
+          ? 2.0 * PI_NUMBER * radius : 1.0;
 
-    /*--- Area-weighted inlet state ---*/
-    const su2double faceArea =
-        GeometryToolbox::Norm(nDim, Normal);
-    const su2double physicalArea = axiFactor * faceArea;
+      /*--- Area-weighted inlet state ---*/
+      const su2double faceArea =
+          GeometryToolbox::Norm(nDim, Normal);
+      const su2double physicalArea = axiFactor * faceArea;
 
-    inletAreaSum += physicalArea;
-    pressureAreaSum += nodes->GetPressure(iPoint) * physicalArea;
-    densityAreaSum += nodes->GetDensity(iPoint) * physicalArea;
-    velocityAreaSum += nodes->GetVelocity(iPoint, 0) * physicalArea;
+      inletAreaSum += physicalArea;
+      pressureAreaSum += nodes->GetPressure(iPoint) * physicalArea;
+      densityAreaSum += nodes->GetDensity(iPoint) * physicalArea;
+      velocityAreaSum += nodes->GetVelocity(iPoint, 0) * physicalArea;
 
-    const su2double soundSpeed =
-        nodes->GetSoundSpeed(iPoint);
+      const su2double soundSpeed =
+          nodes->GetSoundSpeed(iPoint);
 
-    temperatureAreaSum +=
-        nodes->GetTemperature(iPoint) * physicalArea;
+      temperatureAreaSum +=
+          nodes->GetTemperature(iPoint) * physicalArea;
 
-    temperatureVeAreaSum +=
-        nodes->GetTemperature_ve(iPoint) * physicalArea;
+      temperatureVeAreaSum +=
+          nodes->GetTemperature_ve(iPoint) * physicalArea;
 
-    soundSpeedAreaSum += soundSpeed * physicalArea;
+      soundSpeedAreaSum += soundSpeed * physicalArea;
 
-    if (soundSpeed > 0.0) {
-      machAreaSum +=
-          nodes->GetVelocity(iPoint, 0) / soundSpeed * physicalArea;
+      if (soundSpeed > 0.0) {
+        machAreaSum +=
+            nodes->GetVelocity(iPoint, 0) / soundSpeed * physicalArea;
+      }
+
+
     }
-
 
     su2double massFlux = 0.0;
 
@@ -5944,33 +5993,42 @@ void CNEMOEulerSolver::BC_Supersonic_Inlet(
             CURRENT_FUNCTION);
     }
 
-    /*--- REV17F: same sign as LinSysRes.AddBlock ---*/
-    rev17fInlet2D += massFlux;
+    if (boundaryDiagnostics) {
+      /*--- REV17F: same sign as LinSysRes.AddBlock ---*/
+      const su2double diagnosticRadius =
+          geometry->nodes->GetCoord(iPoint, 1);
 
-    massFlowNumerical -= axiFactor * massFlux;
+      const su2double axiFactor =
+          config->GetAxisymmetric()
+          ? 2.0 * PI_NUMBER * diagnosticRadius : 1.0;
+      rev17fInlet2D += massFlux;
 
-    su2double nodalNormalVelocity = 0.0;
-    su2double prescribedNormalVelocity = 0.0;
+      massFlowNumerical -= axiFactor * massFlux;
 
-    for (auto iDim = 0ul; iDim < nDim; iDim++) {
-      nodalNormalVelocity +=
-          nodes->GetVelocity(iPoint, iDim) * Normal[iDim];
+      su2double nodalNormalVelocity = 0.0;
+      su2double prescribedNormalVelocity = 0.0;
 
-      prescribedNormalVelocity +=
-          node_inlet.GetVelocity(0, iDim) * Normal[iDim];
+      for (auto iDim = 0ul; iDim < nDim; iDim++) {
+        nodalNormalVelocity +=
+            nodes->GetVelocity(iPoint, iDim) * Normal[iDim];
+
+        prescribedNormalVelocity +=
+            node_inlet.GetVelocity(0, iDim) * Normal[iDim];
+      }
+
+      massFlowNodal -= axiFactor *
+          nodes->GetDensity(iPoint) * nodalNormalVelocity;
+
+      if (subsonicPrototype)
+        massFlowPrescribed -=
+            axiFactor * rev24bTargetFlux;
+      else
+        massFlowPrescribed -= axiFactor *
+            node_inlet.GetDensity(0) *
+            prescribedNormalVelocity;
+
+
     }
-
-    massFlowNodal -= axiFactor *
-        nodes->GetDensity(iPoint) * nodalNormalVelocity;
-
-    if (subsonicPrototype)
-      massFlowPrescribed -=
-          axiFactor * rev24bTargetFlux;
-    else
-      massFlowPrescribed -= axiFactor *
-          node_inlet.GetDensity(0) *
-          prescribedNormalVelocity;
-
 
     /*--- Jacobian contribution for implicit integration ---*/
     const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
@@ -6183,58 +6241,61 @@ void CNEMOEulerSolver::BC_Supersonic_Inlet(
         << std::endl;
   }
 
-  /*--- REV17F: print unweighted inlet contribution ---*/
-  if (config->GetInnerIter() % 100 == 0 &&
-     SU2_MPI::GetSize() == 1) {
-     std::cout << "[REV17F_INLET_2D]"
-               << " Iter=" << config->GetInnerIter()
-               << " Sum=" << rev17fInlet2D
-               << std::endl;
-  }
+  if (boundaryDiagnostics) {
+    /*--- REV17F: print unweighted inlet contribution ---*/
+    if (config->GetInnerIter() % 100 == 0 &&
+       SU2_MPI::GetSize() == 1) {
+       std::cout << "[REV17F_INLET_2D]"
+                 << " Iter=" << config->GetInnerIter()
+                 << " Sum=" << rev17fInlet2D
+                 << std::endl;
+    }
 
 
-  if (Marker_Tag == "INFLOW") {
+    if (Marker_Tag == "INFLOW") {
+      std::cout
+          << "[REV24B_MASS_FLOW]"
+          << " Iter=" << config->GetInnerIter()
+          << " MaxRelativeError=" << rev24bMaxError
+          << " MaxVelocityScale=" << rev24bMaxScale
+          << std::endl;
+    }
+
+    /*--- MASS_FLOW_DIAGNOSTIC: serial test ---*/
+
+    const su2double massFlowScale =
+        config->GetDensity_Ref() *
+        config->GetVelocity_Ref() * 1000.0;
+
     std::cout
-        << "[REV24B_MASS_FLOW]"
-        << " Iter=" << config->GetInnerIter()
-        << " MaxRelativeError=" << rev24bMaxError
-        << " MaxVelocityScale=" << rev24bMaxScale
-        << std::endl;
-  }
-
-  /*--- MASS_FLOW_DIAGNOSTIC: serial test ---*/
-
-  const su2double massFlowScale =
-      config->GetDensity_Ref() *
-      config->GetVelocity_Ref() * 1000.0;
-
-  std::cout
-      << "[MASS_FLOW_DIAGNOSTIC]"
-      << " Marker=" << Marker_Tag
-      << " Prescribed=" << massFlowPrescribed * massFlowScale
-      << " Nodal=" << massFlowNodal * massFlowScale
-      << " MSW=" << massFlowNumerical * massFlowScale
-      << " [g/s]" << std::endl;
-
-  if (inletAreaSum > 0.0) {
-    std::cout
-        << "[INLET_STATE_DIAGNOSTIC]"
+        << "[MASS_FLOW_DIAGNOSTIC]"
         << " Marker=" << Marker_Tag
-        << " P_internal=" << pressureAreaSum/inletAreaSum
-        << " Rho_internal=" << densityAreaSum/inletAreaSum
-        << " Ux_internal=" << velocityAreaSum/inletAreaSum
-        << " P_prescribed=" << Pressure
-        << " Rho_prescribed=" << node_inlet.GetDensity(0)
-        << " Ux_prescribed=" << node_inlet.GetVelocity(0, 0)
-        << " Th_internal=" << temperatureAreaSum/inletAreaSum
-        << " Tve_internal=" << temperatureVeAreaSum/inletAreaSum
-        << " SoundSpeed_internal=" << soundSpeedAreaSum/inletAreaSum
-        << " MachX_internal=" << machAreaSum/inletAreaSum
-        << " Th_prescribed=" << Temperature
-        << " Tve_prescribed=" << Temperature_ve
-        << std::endl;
-  }
+        << " Prescribed=" << massFlowPrescribed * massFlowScale
+        << " Nodal=" << massFlowNodal * massFlowScale
+        << " MSW=" << massFlowNumerical * massFlowScale
+        << " [g/s]" << std::endl;
 
+    if (inletAreaSum > 0.0) {
+      std::cout
+          << "[INLET_STATE_DIAGNOSTIC]"
+          << " Marker=" << Marker_Tag
+          << " P_internal=" << pressureAreaSum/inletAreaSum
+          << " Rho_internal=" << densityAreaSum/inletAreaSum
+          << " Ux_internal=" << velocityAreaSum/inletAreaSum
+          << " P_prescribed=" << Pressure
+          << " Rho_prescribed=" << node_inlet.GetDensity(0)
+          << " Ux_prescribed=" << node_inlet.GetVelocity(0, 0)
+          << " Th_internal=" << temperatureAreaSum/inletAreaSum
+          << " Tve_internal=" << temperatureVeAreaSum/inletAreaSum
+          << " SoundSpeed_internal=" << soundSpeedAreaSum/inletAreaSum
+          << " MachX_internal=" << machAreaSum/inletAreaSum
+          << " Th_prescribed=" << Temperature
+          << " Tve_prescribed=" << Temperature_ve
+          << std::endl;
+    }
+
+
+  }
 
 }
 
