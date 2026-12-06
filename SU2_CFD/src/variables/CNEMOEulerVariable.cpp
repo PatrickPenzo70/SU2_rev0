@@ -262,9 +262,15 @@ bool CNEMOEulerVariable::Cons2PrimVar(su2double *U, su2double *V,
 
   /*--- Partial derivatives of pressure and temperature ---*/
   if(implicit){
-    fluidmodel->ComputedPdU  (V, eves, val_dPdU  );
-    fluidmodel->ComputedTdU  (V, val_dTdU );
-    fluidmodel->ComputedTvedU(V, eves, val_dTvedU);
+
+    /*--- REV29D3C2: model-specific thermodynamic Jacobian ---*/
+
+    fluidmodel->ComputeThermoDerivatives(
+        V,
+        eves,
+        val_dPdU,
+        val_dTdU,
+        val_dTvedU);
   }
 
   /*--- Sound speed ---*/

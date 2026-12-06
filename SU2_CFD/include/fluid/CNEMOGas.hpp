@@ -216,6 +216,19 @@ public:
    */
   void ComputedTvedU(const su2double *V, const vector<su2double>& val_eves, su2double *val_dTvedU);
 
+  /*--- REV29D3C2: common thermodynamic Jacobian interface ---*/
+  virtual void ComputeThermoDerivatives(
+      const su2double* V,
+      const vector<su2double>& val_eves,
+      su2double* val_dPdU,
+      su2double* val_dTdU,
+      su2double* val_dTvedU) {
+
+    ComputedPdU(V, val_eves, val_dPdU);
+    ComputedTdU(V, val_dTdU);
+    ComputedTvedU(V, val_eves, val_dTvedU);
+  }
+
   /*!
    * \brief Set the translational temperature.
    */

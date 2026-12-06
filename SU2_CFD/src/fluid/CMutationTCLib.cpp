@@ -235,6 +235,33 @@ void CMutationTCLib::ComputedPdU_MPP_Neutral(
 /* Mutation++ two-temperature model                         */
 /*----------------------------------------------------------*/
 
+/*--- REV29D3C2: dispatch to the validated neutral Jacobian ---*/
+
+void CMutationTCLib::ComputeThermoDerivatives(
+    const su2double* V,
+    const vector<su2double>& /*val_eves*/,
+    su2double* val_dPdU,
+    su2double* val_dTdU,
+    su2double* val_dTvedU) {
+
+  if (V == nullptr ||
+      val_dPdU == nullptr ||
+      val_dTdU == nullptr ||
+      val_dTvedU == nullptr) {
+
+    SU2_MPI::Error(
+        "REV29D3C2: invalid thermodynamic Jacobian arrays.",
+        CURRENT_FUNCTION);
+  }
+
+  ComputeThermoDerivatives_MPP_Neutral(
+      V,
+      val_dPdU,
+      val_dTdU,
+      val_dTvedU);
+}
+
+
 void CMutationTCLib::ComputeThermoDerivatives_MPP_Neutral(
     const su2double* V,
     su2double* val_dPdU,

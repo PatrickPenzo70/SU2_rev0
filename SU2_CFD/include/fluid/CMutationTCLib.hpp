@@ -94,6 +94,14 @@ public:
       const su2double* V,
       su2double* val_dPdU);
 
+  /*--- REV29D3C2: Mutation++ thermodynamic Jacobian override ---*/
+  void ComputeThermoDerivatives(
+      const su2double* V,
+      const vector<su2double>& val_eves,
+      su2double* val_dPdU,
+      su2double* val_dTdU,
+      su2double* val_dTvedU) override;
+
   /*--- REV29D3A: consistent neutral thermodynamic Jacobian ---*/
   void ComputeThermoDerivatives_MPP_Neutral(
       const su2double* V,
