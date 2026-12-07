@@ -1,5 +1,12 @@
 
 #include <cstdlib>
+#include <cmath>
+#include <algorithm>
+#include <iomanip>
+#include <sstream>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 /*--- REV29D3B5C1A: optional benchmark mode ---*/
 
 namespace {
@@ -57,6 +64,57 @@ CUpwMSW_NEMO::CUpwMSW_NEMO(unsigned short val_nDim, unsigned short val_nVar,
   CNEMONumerics(val_nDim, val_nVar, val_nPrimVar, val_nPrimVarGrad, config),
   alpha(config->GetMSW_Alpha()) {
 
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+
+  /*--- REV29D3D2A: optional diagnostic model ---*/
+
+  const char* compare_env =
+      std::getenv("SU2_REV29D3D2_COMPARE");
+
+  if (compare_env &&
+      std::string(compare_env) == "1") {
+
+    bool serial_ok = (SU2_MPI::GetSize() == 1);
+
+#ifdef _OPENMP
+    serial_ok = serial_ok && (omp_get_max_threads() == 1);
+#endif
+
+    if (!serial_ok ||
+        nDim != 2 ||
+        nSpecies != 3 ||
+        nVar != 7 ||
+        ionization ||
+        nEl != 0 ||
+        config->GetKind_FluidModel() != MUTATIONPP ||
+        config->GetKind_TimeIntScheme_Flow()
+            != RUNGE_KUTTA_EXPLICIT) {
+
+      SU2_MPI::Error(
+          "Invalid REV29D3D2A diagnostic configuration.",
+          CURRENT_FUNCTION);
+    }
+
+    rev29_compare_model.reset(
+        new CMutationTCLib(config, nDim));
+
+    rev29_jp.resize(nVar, 0.0);
+    rev29_jt.resize(nVar, 0.0);
+    rev29_jtv.resize(nVar, 0.0);
+
+    rev29_max_abs.resize(nVar, 0.0);
+
+    std::cout
+        << "[REV29D3D2A_INIT]"
+        << " Instance=" << this
+        << " nVar=" << nVar
+        << " nSpecies=" << nSpecies
+        << " nDim=" << nDim
+        << std::endl;
+  }
+
+#endif
+
   /*--- Allocate arrays ---*/
   Diff_U   = new su2double [nVar];
   Fc_i     = new su2double [nVar];
@@ -95,6 +153,67 @@ CUpwMSW_NEMO::CUpwMSW_NEMO(unsigned short val_nDim, unsigned short val_nVar,
 
 CUpwMSW_NEMO::~CUpwMSW_NEMO() {
 
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+
+  if (rev29_compare_model) {
+
+    const bool accounting_ok =
+        rev29_reconstructed + rev29_skipped
+            == 2 * rev29_calls &&
+        rev29_compared == rev29_reconstructed &&
+        rev29_checks == rev29_compared * nVar;
+
+    const bool passed =
+        rev29_calls > 0 &&
+        accounting_ok &&
+        rev29_skipped == 0 &&
+        rev29_nonfinite == 0 &&
+        rev29_failed == 0;
+
+    const double coverage =
+        rev29_reconstructed > 0
+        ? 100.0 * rev29_compared / rev29_reconstructed
+        : 0.0;
+
+    std::ostringstream report;
+
+    report << std::setprecision(16)
+        << "[REV29D3D2A_SUMMARY]"
+        << " Instance=" << this
+        << " Calls=" << rev29_calls
+        << " ReconstructedStates=" << rev29_reconstructed
+        << " SkippedStates=" << rev29_skipped
+        << " ComparedStates=" << rev29_compared
+        << " DerivativeChecks=" << rev29_checks
+        << " NonFiniteDerivatives=" << rev29_nonfinite
+        << " FailedComparisons=" << rev29_failed
+        << " MaxNormalizedError=" << rev29_max_normalized
+        << " CoveragePercent=" << coverage
+        << " AccountingOK=" << accounting_ok
+        << " Status="
+        << (rev29_calls == 0
+            ? "NO_CALLS"
+            : (passed ? "PASS" : "FAIL"));
+
+    std::cout << report.str() << std::endl;
+
+    for (unsigned short k = 0; k < nVar; ++k) {
+
+      std::ostringstream detail;
+
+      detail << std::setprecision(16)
+          << "[REV29D3D2A_MAXABS]"
+          << " Instance=" << this
+          << " Variable=" << k
+          << " Error=" << rev29_max_abs[k];
+
+      std::cout << detail.str() << std::endl;
+    }
+  }
+
+#endif
+
+
   delete [] Diff_U;
   delete [] Fc_i;
   delete [] Fc_j;
@@ -128,6 +247,104 @@ CUpwMSW_NEMO::~CUpwMSW_NEMO() {
   delete [] Jacobian_i;
   delete [] Jacobian_j;
 }
+
+
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+
+void CUpwMSW_NEMO::ComparePressureJacobian_REV29D3D2A(
+    const su2double* V,
+    const su2double* old_jp,
+    bool reconstructed) {
+
+  if (!rev29_compare_model)
+    return;
+
+  if (!reconstructed) {
+    ++rev29_skipped;
+    return;
+  }
+
+  ++rev29_reconstructed;
+
+  rev29_compare_model->ComputeThermoDerivatives_MPP_Neutral(
+      V,
+      rev29_jp.data(),
+      rev29_jt.data(),
+      rev29_jtv.data());
+
+  ++rev29_compared;
+
+  const su2double rtol = 1.0e-9;
+
+  /* Absolute tolerances in the SI units of each derivative. */
+
+  for (unsigned short k = 0; k < nVar; ++k) {
+
+    ++rev29_checks;
+
+    const bool finite_old = std::isfinite(old_jp[k]);
+    const bool finite_p   = std::isfinite(rev29_jp[k]);
+    const bool finite_t   = std::isfinite(rev29_jt[k]);
+    const bool finite_tv  = std::isfinite(rev29_jtv[k]);
+
+    rev29_nonfinite += !finite_old;
+    rev29_nonfinite += !finite_p;
+    rev29_nonfinite += !finite_t;
+    rev29_nonfinite += !finite_tv;
+
+    if (!finite_old || !finite_p ||
+        !finite_t || !finite_tv) {
+
+      ++rev29_failed;
+      continue;
+    }
+
+    const su2double atol =
+        (k < nSpecies) ? 1.0e-8 : 1.0e-12;
+
+    const su2double abs_error =
+        std::abs(rev29_jp[k] - old_jp[k]);
+
+    const su2double scale =
+        atol + rtol *
+        std::max(std::abs(rev29_jp[k]),
+                 std::abs(old_jp[k]));
+
+    const su2double normalized =
+        abs_error / scale;
+
+    rev29_max_abs[k] =
+        std::max(rev29_max_abs[k], abs_error);
+
+    rev29_max_normalized =
+        std::max(rev29_max_normalized, normalized);
+
+    if (normalized > 1.0) {
+
+      ++rev29_failed;
+
+      if (rev29_failed <= 20) {
+
+        std::ostringstream report;
+
+        report << std::setprecision(16)
+            << "[REV29D3D2A_FAIL]"
+            << " Instance=" << this
+            << " Variable=" << k
+            << " Th=" << V[T_INDEX]
+            << " Tve=" << V[TVE_INDEX]
+            << " OLD=" << old_jp[k]
+            << " NEW=" << rev29_jp[k]
+            << " AbsError=" << abs_error
+            << " Normalized=" << normalized;
+
+        std::cout << report.str() << std::endl;
+      }
+    }
+  }
+}
+
+#endif
 
 CNumerics::ResidualType<> CUpwMSW_NEMO::ComputeResidual(const CConfig *config) {
 
@@ -245,6 +462,20 @@ CNumerics::ResidualType<> CUpwMSW_NEMO::ComputeResidual(const CConfig *config) {
 
     mpp->ComputedPdU_MPP_Neutral(Vst_i, dPdUst_i);
     mpp->ComputedPdU_MPP_Neutral(Vst_j, dPdUst_j);
+
+    /*--- REV29D3D2A: diagnostic only; OLD remains active ---*/
+
+    if (rev29_compare_model) {
+
+      ++rev29_calls;
+
+      ComparePressureJacobian_REV29D3D2A(
+          Vst_i, dPdUst_i, reconstructed_i);
+
+      ComparePressureJacobian_REV29D3D2A(
+          Vst_j, dPdUst_j, reconstructed_j);
+    }
+
 
   } else
 

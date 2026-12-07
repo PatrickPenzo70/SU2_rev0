@@ -28,6 +28,8 @@
 #pragma once
 
 #include "../CNEMONumerics.hpp"
+#include <memory>
+#include <vector>
 
 /*!
  * \class CUpwMSW_NEMO
@@ -49,6 +51,36 @@ private:
     su2double *Ust_i, *Ust_j, *Vst_i, *Vst_j;
     su2double *dPdUst_i, *dPdUst_j;
     su2double **P_Tensor, **invP_Tensor;
+
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+
+    /*--- REV29D3D2A: independent MSW Jacobian comparison ---*/
+
+    std::unique_ptr<CMutationTCLib> rev29_compare_model;
+
+    std::vector<su2double> rev29_jp;
+    std::vector<su2double> rev29_jt;
+    std::vector<su2double> rev29_jtv;
+
+    unsigned long long rev29_calls = 0;
+    unsigned long long rev29_reconstructed = 0;
+    unsigned long long rev29_skipped = 0;
+    unsigned long long rev29_compared = 0;
+    unsigned long long rev29_checks = 0;
+    unsigned long long rev29_nonfinite = 0;
+    unsigned long long rev29_failed = 0;
+
+    su2double rev29_max_normalized = 0.0;
+
+    std::vector<su2double> rev29_max_abs;
+
+    void ComparePressureJacobian_REV29D3D2A(
+        const su2double* V,
+        const su2double* old_jp,
+        bool reconstructed);
+
+#endif
+
 
 public:
 
