@@ -1,3 +1,15 @@
+
+#include <cstdlib>
+#include <cstring>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <vector>
+#include <set>
+#include <algorithm>
+#include "../../include/fluid/CMutationTCLib.hpp"
+
 #include <cstdlib>
 #include <cmath>
 #include <algorithm>
@@ -75,6 +87,506 @@ void CNEMONSSolver::Preprocessing(CGeometry *geometry, CSolver **solver_containe
   /*--- Common preprocessing steps (implemented by CNEMOEulerSolver) ---*/
 
   CommonPreprocessing(geometry, solver_container, config, iMesh, iRKStep, RunTime_EqSystem, Output);
+
+  /*--- REV29D3C3B: spatial thermodynamic Jacobian diagnostic ---*/
+
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+
+  const char* rev29_mesh_env =
+      std::getenv("SU2_REV29D3C3B_MESH");
+
+  if (rev29_mesh_env != nullptr &&
+      std::strcmp(rev29_mesh_env, "1") == 0) {
+
+    /*--- REV29D3C3B2: configured flow time scheme guard ---*/
+
+    std::cout << "[REV29D3C3B2_GUARD]"
+              << " MPI_Size=" << SU2_MPI::GetSize()
+              << " OMP_MaxThreads=" << omp_get_max_threads()
+              << " nDim=" << nDim
+              << " nSpecies=" << nSpecies
+              << " nVar=" << nVar
+              << " nPoint=" << nPoint
+              << " nPointDomain=" << nPointDomain
+              << " FluidModel="
+              << static_cast<int>(config->GetKind_FluidModel())
+              << " ExpectedFluidModel="
+              << static_cast<int>(MUTATIONPP)
+              << " ActiveTimeScheme="
+              << static_cast<int>(config->GetKind_TimeIntScheme())
+              << " ConfiguredTimeScheme="
+              << static_cast<int>(config->GetKind_TimeIntScheme_Flow())
+              << " ExpectedTimeScheme="
+              << static_cast<int>(RUNGE_KUTTA_EXPLICIT)
+              << " Output=" << Output
+              << " iMesh=" << iMesh
+              << " iRKStep=" << iRKStep
+              << " InnerIter=" << config->GetInnerIter()
+              << " RuntimeEqSystem=" << RunTime_EqSystem
+              << std::endl;
+
+    std::cout << "[REV29D3C3B2_CHECKS]"
+              << " MPI_OK=" << (SU2_MPI::GetSize() == 1)
+              << " OMP_OK=" << (omp_get_max_threads() == 1)
+              << " DIM_OK=" << (nDim == 2)
+              << " SPECIES_OK=" << (nSpecies == 3)
+              << " NVAR_OK=" << (nVar == 7)
+              << " POINTS_OK=" << (nPoint == nPointDomain)
+              << " FLUID_OK="
+              << (config->GetKind_FluidModel() == MUTATIONPP)
+              << " TIME_OK="
+              << (config->GetKind_TimeIntScheme_Flow() ==
+                  RUNGE_KUTTA_EXPLICIT)
+              << std::endl;
+
+    if (SU2_MPI::GetSize() != 1 ||
+        omp_get_max_threads() != 1 ||
+        nDim != 2 ||
+        nSpecies != 3 ||
+        nVar != 7 ||
+        nPoint != nPointDomain ||
+        config->GetKind_FluidModel() != MUTATIONPP ||
+        config->GetKind_TimeIntScheme_Flow() != RUNGE_KUTTA_EXPLICIT) {
+
+      SU2_MPI::Error(
+          "Invalid REV29D3C3B diagnostic configuration.",
+          CURRENT_FUNCTION);
+    }
+
+    static bool rev29_mesh_done = false;
+
+    if (!rev29_mesh_done && !Output && iMesh == MESH_0) {
+
+      rev29_mesh_done = true;
+
+      const char* csv_path =
+          std::getenv("SU2_REV29D3C3B_CSV");
+
+      if (csv_path == nullptr || csv_path[0] == '\0') {
+
+        SU2_MPI::Error(
+            "Set SU2_REV29D3C3B_CSV before running.",
+            CURRENT_FUNCTION);
+      }
+
+      std::ofstream csv(csv_path);
+
+      if (!csv) {
+
+        SU2_MPI::Error(
+            "Cannot open REV29D3C3B CSV.",
+            CURRENT_FUNCTION);
+      }
+
+      csv << std::scientific << std::setprecision(17);
+
+      /*--- Independent thermodynamic model ---*/
+
+      CMutationTCLib diagnostic_model(config, nDim);
+
+      const unsigned short IE = nSpecies + nDim;
+      const unsigned short IVE = IE + 1;
+
+      const double nan_value =
+          std::numeric_limits<double>::quiet_NaN();
+
+      std::vector<su2double> jp(nVar, nan_value);
+      std::vector<su2double> jt(nVar, nan_value);
+      std::vector<su2double> jtv(nVar, nan_value);
+
+      std::vector<su2double> rhos(nSpecies, 0.0);
+
+      const char* names[] = {
+          "rho_Ar", "rho_H2", "rho_H",
+          "rho_uz", "rho_ur", "rho_E", "rho_Eve"
+      };
+
+      csv << "PointID,z,r,rho_Ar,rho_H2,rho_H"
+          << ",Pressure,Temperature_tr,Temperature_ve"
+          << ",RhoCv_tr,RhoCv_ve"
+          << ",SensitivityTR,SensitivityVE,Chi";
+
+      for (unsigned short j = 0; j < nVar; ++j)
+        csv << ",dp_d" << names[j];
+
+      for (unsigned short j = 0; j < nVar; ++j)
+        csv << ",dTh_d" << names[j];
+
+      for (unsigned short j = 0; j < nVar; ++j)
+        csv << ",dTve_d" << names[j];
+
+      csv << ",MaxIdentityError,Status\n";
+
+      std::set<unsigned long> unique_ids;
+
+      unsigned long checked = 0;
+      unsigned long skipped = 0;
+      unsigned long failed = 0;
+      unsigned long nonfinite = 0;
+      unsigned long invalid_cv = 0;
+      unsigned long identity_errors = 0;
+      unsigned long derivative_checks = 0;
+
+      double min_ctr = std::numeric_limits<double>::infinity();
+      double min_cve = std::numeric_limits<double>::infinity();
+      double max_sve = 0.0;
+      double max_chi = 0.0;
+      double global_max_error = 0.0;
+
+      unsigned long min_ctr_id = 0;
+      unsigned long min_cve_id = 0;
+      unsigned long max_sve_id = 0;
+      unsigned long max_chi_id = 0;
+
+      std::cout << "[REV29D3C3B_START]"
+                << " InnerIter=" << config->GetInnerIter()
+                << " RKStep=" << iRKStep
+                << " Mesh=" << iMesh
+                << " ErrorCounter=" << ErrorCounter
+                << " DomainPoints=" << nPointDomain
+                << std::endl;
+
+      for (unsigned long iPoint = 0;
+           iPoint < nPointDomain; ++iPoint) {
+
+        const unsigned long gid =
+            geometry->nodes->GetGlobalIndex(iPoint);
+
+        const auto coord =
+            geometry->nodes->GetCoord(iPoint);
+
+        const su2double* V =
+            nodes->GetPrimitive(iPoint);
+
+        unique_ids.insert(gid);
+
+        const double Th = nodes->GetTemperature(iPoint);
+        const double Tv = nodes->GetTemperature_ve(iPoint);
+        const double p = nodes->GetPressure(iPoint);
+
+        const double Ctr = nodes->GetRhoCv_tr(iPoint);
+        const double Cve = nodes->GetRhoCv_ve(iPoint);
+
+        bool valid =
+            std::isfinite(Th) && Th > 0.0 &&
+            std::isfinite(Tv) && Tv > 0.0 &&
+            std::isfinite(p) && p > 0.0;
+
+        double rho = 0.0;
+
+        for (unsigned short s = 0; s < nSpecies; ++s) {
+
+          rhos[s] = V[s];
+
+          valid = valid &&
+              std::isfinite(rhos[s]) &&
+              rhos[s] >= 0.0;
+
+          rho += rhos[s];
+        }
+
+        valid = valid && std::isfinite(rho) && rho > 0.0;
+
+        for (unsigned short d = 0; d < nDim; ++d)
+          valid = valid &&
+              std::isfinite(V[nSpecies+2+d]);
+
+        const bool valid_cv =
+            std::isfinite(Ctr) && Ctr > 0.0 &&
+            std::isfinite(Cve) && Cve > 0.0;
+
+        if (!valid_cv) ++invalid_cv;
+
+        csv << gid
+            << "," << coord[0]
+            << "," << coord[1];
+
+        for (unsigned short s = 0; s < nSpecies; ++s)
+          csv << "," << rhos[s];
+
+        csv << "," << p
+            << "," << Th
+            << "," << Tv
+            << "," << Ctr
+            << "," << Cve;
+
+        if (!valid || !valid_cv) {
+
+          ++skipped;
+
+          for (unsigned short j = 0; j < 3+3*nVar+1; ++j)
+            csv << "," << nan_value;
+
+          csv << ",SKIP\n";
+          continue;
+        }
+
+        /*--- Reset diagnostic arrays ---*/
+
+        std::fill(jp.begin(), jp.end(), nan_value);
+        std::fill(jt.begin(), jt.end(), nan_value);
+        std::fill(jtv.begin(), jtv.end(), nan_value);
+
+        /*--- Synchronize the independent model ---*/
+
+        diagnostic_model.SetTDStateRhosTTv(rhos, Th, Tv);
+
+        const auto eves =
+            diagnostic_model.ComputeSpeciesEve(Tv);
+
+        diagnostic_model.ComputeSpeciesCvVibEle(Tv);
+
+        const double Ctr_ref =
+            diagnostic_model.ComputerhoCvtr();
+
+        const double Cve_ref =
+            diagnostic_model.ComputerhoCvve();
+
+        const double p_ref =
+            diagnostic_model.ComputePressure();
+
+        if (!std::isfinite(Ctr_ref) || Ctr_ref <= 0.0 ||
+            !std::isfinite(Cve_ref) || Cve_ref <= 0.0 ||
+            !std::isfinite(p_ref) || p_ref <= 0.0) {
+
+          ++skipped;
+          ++invalid_cv;
+
+          for (unsigned short j = 0; j < 3+3*nVar+1; ++j)
+            csv << "," << nan_value;
+
+          csv << ",SKIP_MODEL\n";
+          continue;
+        }
+
+        /*--- Evaluate all 21 thermodynamic derivatives ---*/
+
+        diagnostic_model.ComputeThermoDerivatives(
+            V,
+            eves,
+            jp.data(),
+            jt.data(),
+            jtv.data());
+
+        ++checked;
+
+        unsigned long local_nonfinite = 0;
+        unsigned long local_errors = 0;
+
+        double max_error = 0.0;
+
+        for (unsigned short j = 0; j < nVar; ++j) {
+
+          derivative_checks += 3;
+
+          if (!std::isfinite(jp[j])) ++local_nonfinite;
+          if (!std::isfinite(jt[j])) ++local_nonfinite;
+          if (!std::isfinite(jtv[j])) ++local_nonfinite;
+        }
+
+        /*--- Normalized algebraic consistency checks ---*/
+
+        auto check = [&](double a, double b) {
+
+          if (!std::isfinite(a) || !std::isfinite(b)) {
+
+            ++local_errors;
+            max_error =
+                std::numeric_limits<double>::infinity();
+            return;
+          }
+
+          const double scale =
+              std::max(std::abs(a), std::abs(b));
+
+          const double tol =
+              1.0e-12 + 1.0e-9*scale;
+
+          const double error =
+              std::abs(a-b)/tol;
+
+          max_error = std::max(max_error, error);
+
+          if (error > 1.0)
+            ++local_errors;
+        };
+
+        const double B = p/Th;
+
+        check(Ctr, Ctr_ref);
+        check(Cve, Cve_ref);
+        check(p, p_ref);
+
+        check(jt[IE], 1.0/Ctr);
+        check(jt[IVE], -1.0/Ctr);
+        check(jtv[IVE], 1.0/Cve);
+
+        check(jp[IE], B/Ctr);
+        check(jp[IVE], -B/Ctr);
+
+        check(jt[IE]+jt[IVE], 0.0);
+        check(jp[IE]+jp[IVE], 0.0);
+
+        check(jtv[IE], 0.0);
+
+        for (unsigned short d = 0; d < nDim; ++d) {
+
+          const unsigned short j = nSpecies+d;
+
+          check(jtv[j], 0.0);
+
+          check(jt[j], -V[nSpecies+2+d]/Ctr);
+
+          check(jp[j], B*jt[j]);
+        }
+
+        /*--- Species-density derivative checks ---*/
+
+        const auto molar_mass =
+            diagnostic_model.GetSpeciesMolarMass();
+
+        const double Ru =
+            1000.0*8.31446261815324;
+
+        /*
+         * Recover the effective gas constant using
+         * the solver pressure and mixture composition.
+         * This avoids introducing a different Ru into
+         * the consistency test.
+         */
+
+        double sum_rho_over_M = 0.0;
+
+        for (unsigned short s = 0; s < nSpecies; ++s)
+          sum_rho_over_M += rhos[s]/molar_mass[s];
+
+        const double Ru_eff = B/sum_rho_over_M;
+
+        for (unsigned short s = 0; s < nSpecies; ++s) {
+
+          const double Rs = Ru_eff/molar_mass[s];
+
+          check(jp[s], Rs*Th+B*jt[s]);
+          check(Cve*jtv[s], -eves[s]);
+        }
+
+        (void)Ru;
+
+        nonfinite += local_nonfinite;
+        identity_errors += local_errors;
+
+        global_max_error =
+            std::max(global_max_error, max_error);
+
+        const bool node_failed =
+            local_nonfinite != 0 ||
+            local_errors != 0;
+
+        if (node_failed) ++failed;
+
+        const double str = 1.0/Ctr;
+        const double sve = 1.0/Cve;
+        const double chi = Ctr/Cve;
+
+        if (!node_failed) {
+
+          if (Ctr < min_ctr) {
+            min_ctr = Ctr;
+            min_ctr_id = gid;
+          }
+
+          if (Cve < min_cve) {
+            min_cve = Cve;
+            min_cve_id = gid;
+          }
+
+          if (sve > max_sve) {
+            max_sve = sve;
+            max_sve_id = gid;
+          }
+
+          if (chi > max_chi) {
+            max_chi = chi;
+            max_chi_id = gid;
+          }
+        }
+
+        csv << "," << str
+            << "," << sve
+            << "," << chi;
+
+        for (const auto& value : jp)
+          csv << "," << value;
+
+        for (const auto& value : jt)
+          csv << "," << value;
+
+        for (const auto& value : jtv)
+          csv << "," << value;
+
+        csv << "," << max_error
+            << "," << (node_failed ? "FAIL" : "PASS")
+            << "\n";
+      }
+
+      csv.close();
+
+      if (!csv) {
+
+        SU2_MPI::Error(
+            "REV29D3C3B CSV write failure.",
+            CURRENT_FUNCTION);
+      }
+
+      const double coverage =
+          nPointDomain > 0 ?
+          100.0*checked/nPointDomain : 0.0;
+
+      const bool passed =
+          checked == nPointDomain &&
+          unique_ids.size() == nPointDomain &&
+          skipped == 0 &&
+          failed == 0 &&
+          nonfinite == 0 &&
+          invalid_cv == 0 &&
+          identity_errors == 0 &&
+          ErrorCounter == 0;
+
+      std::cout << "[REV29D3C3B_SUMMARY]"
+                << " MeshPoints=" << nPoint
+                << " DomainPoints=" << nPointDomain
+                << " UniquePoints=" << unique_ids.size()
+                << " CheckedPoints=" << checked
+                << " SkippedPoints=" << skipped
+                << " FailedPoints=" << failed
+                << " DerivativeChecks=" << derivative_checks
+                << " NonFiniteDerivatives=" << nonfinite
+                << " InvalidHeatCapacities=" << invalid_cv
+                << " IdentityErrors=" << identity_errors
+                << " MaxIdentityError=" << global_max_error
+                << " CoveragePercent=" << coverage
+                << " Status=" << (passed ? "PASS" : "FAIL")
+                << std::endl;
+
+      std::cout << "[REV29D3C3B_EXTREMA]"
+                << " MinCtr=" << min_ctr
+                << " MinCtrPointID=" << min_ctr_id
+                << " MinCve=" << min_cve
+                << " MinCvePointID=" << min_cve_id
+                << " MaxSensitivityVE=" << max_sve
+                << " MaxSensitivityVEPointID=" << max_sve_id
+                << " MaxChi=" << max_chi
+                << " MaxChiPointID=" << max_chi_id
+                << std::endl;
+
+      std::cout << "[REV29D3C3B_CSV] "
+                << csv_path << std::endl;
+    }
+  }
+
+#endif
+
+
 
   /*--- Compute gradient for MUSCL reconstruction. ---*/
 
