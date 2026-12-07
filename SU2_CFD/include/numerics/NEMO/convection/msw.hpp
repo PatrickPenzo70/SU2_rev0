@@ -50,6 +50,14 @@ private:
     su2double ProjVel_i, ProjVel_j;
     su2double *Ust_i, *Ust_j, *Vst_i, *Vst_j;
     su2double *dPdUst_i, *dPdUst_j;
+
+    /*--- REV29D3D2B: unified active thermodynamic Jacobian ---*/
+
+    std::vector<su2double> dTdUst_i;
+    std::vector<su2double> dTdUst_j;
+
+    std::vector<su2double> dTvedUst_i;
+    std::vector<su2double> dTvedUst_j;
     su2double **P_Tensor, **invP_Tensor;
 
 #if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)

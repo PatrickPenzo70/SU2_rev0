@@ -135,6 +135,14 @@ CUpwMSW_NEMO::CUpwMSW_NEMO(unsigned short val_nDim, unsigned short val_nVar,
   dPdUst_i = new su2double [nVar];
   dPdUst_j = new su2double [nVar];
 
+  /*--- REV29D3D2B: temperature derivative storage ---*/
+
+  dTdUst_i.resize(nVar, 0.0);
+  dTdUst_j.resize(nVar, 0.0);
+
+  dTvedUst_i.resize(nVar, 0.0);
+  dTvedUst_j.resize(nVar, 0.0);
+
   P_Tensor    = new su2double* [nVar];
   invP_Tensor = new su2double* [nVar];
   for (auto iVar = 0ul; iVar < nVar; iVar++) {
@@ -474,6 +482,70 @@ CNumerics::ResidualType<> CUpwMSW_NEMO::ComputeResidual(const CConfig *config) {
 
       ComparePressureJacobian_REV29D3D2A(
           Vst_j, dPdUst_j, reconstructed_j);
+    }
+
+    /*--- REV29D3D2B: optional active unified Jacobian ---*/
+
+    static const bool rev29_active_new = []() {
+
+      const char* env =
+          std::getenv("SU2_REV29D3D2_ACTIVE_NEW");
+
+      return env && std::string(env) == "1";
+
+    }();
+
+    if (rev29_active_new) {
+
+      if (!reconstructed_i || !reconstructed_j) {
+
+        SU2_MPI::Error(
+            "REV29D3D2B: invalid reconstructed MSW state.",
+            CURRENT_FUNCTION);
+      }
+
+      if (nSpecies != 3 || nDim != 2 || nVar != 7) {
+
+        SU2_MPI::Error(
+            "REV29D3D2B: unsupported experimental configuration.",
+            CURRENT_FUNCTION);
+      }
+
+      /*
+       * The Mutation++ override currently does not use
+       * the species vib-electronic energy argument.
+       */
+
+      static const std::vector<su2double> unused_eves;
+
+      mpp->ComputeThermoDerivatives(
+          Vst_i,
+          unused_eves,
+          dPdUst_i,
+          dTdUst_i.data(),
+          dTvedUst_i.data());
+
+      mpp->ComputeThermoDerivatives(
+          Vst_j,
+          unused_eves,
+          dPdUst_j,
+          dTdUst_j.data(),
+          dTvedUst_j.data());
+
+      static bool rev29_active_reported = false;
+
+      if (!rev29_active_reported) {
+
+        rev29_active_reported = true;
+
+        std::cout
+            << "[REV29D3D2B_ACTIVE]"
+            << " Mode=NEW"
+            << " nSpecies=" << nSpecies
+            << " nDim=" << nDim
+            << " nVar=" << nVar
+            << std::endl;
+      }
     }
 
 
