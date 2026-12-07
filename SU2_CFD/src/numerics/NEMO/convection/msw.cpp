@@ -85,7 +85,6 @@ CUpwMSW_NEMO::CUpwMSW_NEMO(unsigned short val_nDim, unsigned short val_nVar,
   }
 
   Flux   = new su2double[nVar];
-  Flux   = new su2double[nVar];
   Jacobian_i = new su2double* [nVar];
   Jacobian_j = new su2double* [nVar];
   for (auto iVar = 0ul; iVar < nVar; iVar++) {
