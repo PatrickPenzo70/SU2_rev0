@@ -27,6 +27,14 @@
 
 #include "../../include/variables/CNEMOEulerVariable.hpp"
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <algorithm>
+#include <limits>
+#include <vector>
+#include <atomic>
+
 
 CNEMOEulerVariable::CNEMOEulerVariable(su2double val_pressure,
                                        const su2double *val_massfrac,
@@ -271,6 +279,143 @@ bool CNEMOEulerVariable::Cons2PrimVar(su2double *U, su2double *V,
         val_dPdU,
         val_dTdU,
         val_dTvedU);
+  }
+
+
+  /*--- REV29D3C3A: explicit thermodynamic Jacobian diagnostic ---*/
+
+  const char* rev29_nodal_env =
+      std::getenv("SU2_REV29D3C_NODAL");
+
+  if (!implicit && !nonPhys &&
+      rev29_nodal_env != nullptr &&
+      std::strcmp(rev29_nodal_env, "1") == 0) {
+
+    const unsigned short IE = nSpecies + nDim;
+    const unsigned short IVE = IE + 1;
+
+    const su2double nan_value =
+        std::numeric_limits<double>::quiet_NaN();
+
+    vector<su2double> jp(nVar, nan_value);
+    vector<su2double> jt(nVar, nan_value);
+    vector<su2double> jtv(nVar, nan_value);
+
+    fluidmodel->ComputeThermoDerivatives(
+        V,
+        eves,
+        jp.data(),
+        jt.data(),
+        jtv.data());
+
+    const su2double Ctr = V[RHOCVTR_INDEX];
+    const su2double Cve = V[RHOCVVE_INDEX];
+
+    const su2double B = V[P_INDEX] / V[T_INDEX];
+
+    unsigned long nonfinite = 0;
+    unsigned long identity_errors = 0;
+
+    for (unsigned short j = 0; j < nVar; ++j) {
+
+      if (!std::isfinite(jp[j]))  ++nonfinite;
+      if (!std::isfinite(jt[j]))  ++nonfinite;
+      if (!std::isfinite(jtv[j])) ++nonfinite;
+    }
+
+    auto close = [](su2double a, su2double b) {
+
+      if (!std::isfinite(a) || !std::isfinite(b))
+        return false;
+
+      const su2double scale =
+          std::max(std::abs(a), std::abs(b));
+
+      return std::abs(a-b) <=
+             1.0e-12 + 1.0e-9*scale;
+    };
+
+    const bool valid_cv =
+        std::isfinite(Ctr) && Ctr > 0.0 &&
+        std::isfinite(Cve) && Cve > 0.0;
+
+    const bool valid_B =
+        std::isfinite(B) && B > 0.0;
+
+    if (valid_cv && valid_B) {
+
+      if (!close(jt[IE], 1.0/Ctr))
+        ++identity_errors;
+
+      if (!close(jt[IVE], -1.0/Ctr))
+        ++identity_errors;
+
+      if (!close(jtv[IVE], 1.0/Cve))
+        ++identity_errors;
+
+      if (!close(jp[IE], B/Ctr))
+        ++identity_errors;
+
+      if (!close(jp[IVE], -B/Ctr))
+        ++identity_errors;
+
+      if (!close(jt[IE] + jt[IVE], 0.0))
+        ++identity_errors;
+
+      if (!close(jp[IE] + jp[IVE], 0.0))
+        ++identity_errors;
+
+      if (jtv[IE] != 0.0)
+        ++identity_errors;
+
+      for (unsigned short d = 0; d < nDim; ++d) {
+
+        const unsigned short j = nSpecies+d;
+
+        if (jtv[j] != 0.0)
+          ++identity_errors;
+
+        if (!close(jt[j], -V[VEL_INDEX+d]/Ctr))
+          ++identity_errors;
+
+        if (!close(jp[j], B*jt[j]))
+          ++identity_errors;
+      }
+    }
+
+    static std::atomic<unsigned long> evaluations{0};
+
+    const unsigned long count = ++evaluations;
+
+    const bool failed =
+        nonfinite != 0 ||
+        identity_errors != 0 ||
+        !valid_cv ||
+        !valid_B;
+
+    if (count <= 10 || failed || count % 10000 == 0) {
+
+      std::cout
+          << "[REV29D3C3A_NODAL]"
+          << " Evaluation=" << count
+          << " Th=" << V[T_INDEX]
+          << " Tve=" << V[TVE_INDEX]
+          << " Pressure=" << V[P_INDEX]
+          << " Ctr=" << Ctr
+          << " Cve=" << Cve
+          << " B=" << B
+          << " dTh_dE=" << jt[IE]
+          << " dTh_dEve=" << jt[IVE]
+          << " dTve_dEve=" << jtv[IVE]
+          << " dp_dE=" << jp[IE]
+          << " dp_dEve=" << jp[IVE]
+          << " NonFinite=" << nonfinite
+          << " InvalidCv=" << !valid_cv
+          << " InvalidB=" << !valid_B
+          << " IdentityErrors=" << identity_errors
+          << " Status=" << (failed ? "FAIL" : "PASS")
+          << std::endl;
+    }
   }
 
   /*--- Sound speed ---*/
