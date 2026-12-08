@@ -359,6 +359,1163 @@ CNumerics::ResidualType<> CUpwMSW_NEMO::ComputeResidual(const CConfig *config) {
   /*--- Set parameters in the numerical method ---*/
   const su2double epsilon = 0.0;
 
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+
+  /*--- REV29D3D3A: characteristic decomposition diagnostic ---*/
+
+  const char* characteristic_env =
+      std::getenv("SU2_REV29D3D3_CHARACTERISTIC");
+
+  const bool characteristic_enabled =
+      characteristic_env &&
+      std::string(characteristic_env) == "1";
+
+  struct REV29CharacteristicStats {
+
+    unsigned long long calls = 0;
+    unsigned long long checked = 0;
+    unsigned long long failed = 0;
+    unsigned long long nonfinite = 0;
+    unsigned long long side_i = 0;
+    unsigned long long side_j = 0;
+
+    double maxima[11] = {};
+
+    ~REV29CharacteristicStats() {
+
+      if (calls == 0)
+        return;
+
+      const bool accounting_ok =
+          checked == 2*calls &&
+          side_i == calls &&
+          side_j == calls;
+
+      std::ostringstream report;
+
+      report << std::setprecision(16)
+          << "[REV29D3D3A_SUMMARY]"
+          << " Calls=" << calls
+          << " CheckedStates=" << checked
+          << " States_i=" << side_i
+          << " States_j=" << side_j
+          << " FailedStates=" << failed
+          << " NonFiniteStates=" << nonfinite
+          << " MaxNormalError=" << maxima[0]
+          << " MaxBasisError=" << maxima[1]
+          << " MaxSoundSpeedError=" << maxima[2]
+          << " MaxPPinvError=" << maxima[3]
+          << " MaxPinvPError=" << maxima[4]
+          << " MaxEigenvectorError=" << maxima[5]
+          << " MaxJacobianError=" << maxima[6]
+          << " MaxSplittingError=" << maxima[7]
+          << " MaxPhysicalFluxError=" << maxima[8]
+          << " MaxEigenvalueError=" << maxima[9]
+          << " MaxVelocityError=" << maxima[10]
+          << " AccountingOK=" << accounting_ok
+          << " CoveragePercent="
+          << 100.0*checked/(2.0*calls)
+          << " Status="
+          << (accounting_ok && failed == 0 &&
+              nonfinite == 0 ? "PASS" : "FAIL");
+
+      std::cout << report.str() << std::endl;
+    }
+  };
+
+  static REV29CharacteristicStats characteristic_stats;
+
+  if (characteristic_enabled) {
+
+    bool serial_ok = SU2_MPI::GetSize() == 1;
+
+#ifdef _OPENMP
+    serial_ok = serial_ok && omp_get_max_threads() == 1;
+#endif
+
+    if (!serial_ok ||
+        nDim != 2 ||
+        nSpecies != 3 ||
+        nVar != 7 ||
+        ionization ||
+        nEl != 0 ||
+        config->GetKind_FluidModel() != MUTATIONPP ||
+        config->GetKind_TimeIntScheme_Flow()
+            != RUNGE_KUTTA_EXPLICIT) {
+
+      SU2_MPI::Error(
+          "Invalid REV29D3D3A configuration.",
+          CURRENT_FUNCTION);
+    }
+
+    ++characteristic_stats.calls;
+  }
+
+  auto check_characteristic =
+      [&](const su2double* U,
+          const su2double* V,
+          const su2double* jp,
+          const su2double* tangent,
+          const su2double* split,
+          const su2double projected_velocity,
+          const bool positive) {
+
+    if (!characteristic_enabled)
+      return;
+
+    auto& stats = characteristic_stats;
+
+    ++stats.checked;
+
+    if (positive)
+      ++stats.side_i;
+    else
+      ++stats.side_j;
+
+    constexpr unsigned short N = 7;
+
+    double error[11] = {};
+
+    const double rho = V[RHO_INDEX];
+    const double a = V[A_INDEX];
+    const double H = V[H_INDEX];
+    const double eve = U[6]/rho;
+
+    const double nx = UnitNormal[0];
+    const double ny = UnitNormal[1];
+
+    const double ux = V[VEL_INDEX];
+    const double uy = V[VEL_INDEX+1];
+
+    const double un = ux*nx + uy*ny;
+    const double u2 = ux*ux + uy*uy;
+
+    bool finite =
+        std::isfinite(rho) && rho > 0.0 &&
+        std::isfinite(a) && a > 0.0 &&
+        std::isfinite(H) &&
+        std::isfinite(eve) &&
+        std::isfinite(Area) && Area > 0.0;
+
+    auto update = [&](unsigned short test, double value) {
+
+      if (!std::isfinite(value)) {
+        finite = false;
+        return;
+      }
+
+      error[test] = std::max(
+          error[test], std::abs(value));
+    };
+
+    for (unsigned short k = 0; k < N; ++k) {
+
+      finite = finite &&
+          std::isfinite(U[k]) &&
+          std::isfinite(jp[k]) &&
+          std::isfinite(split[k]);
+
+      for (unsigned short q = 0; q < N; ++q) {
+
+        finite = finite &&
+            std::isfinite(P_Tensor[k][q]) &&
+            std::isfinite(invP_Tensor[k][q]);
+      }
+    }
+
+    if (!finite) {
+      ++stats.nonfinite;
+      ++stats.failed;
+
+      std::cout
+          << "[REV29D3D3A_STATE]"
+          << " Side=" << (positive ? "i" : "j")
+          << " Status=NONFINITE"
+          << std::endl;
+
+      return;
+    }
+
+    /*--- CH01: unit normal ---*/
+
+    update(0, nx*nx + ny*ny - 1.0);
+
+    /*--- CH02: orthonormal basis ---*/
+
+    update(1, nx*tangent[0] + ny*tangent[1]);
+
+    update(1,
+        tangent[0]*tangent[0] +
+        tangent[1]*tangent[1] - 1.0);
+
+    /*--- CH03: sound speed from pressure Jacobian ---*/
+
+    double a2_thermo = 0.0;
+
+    for (unsigned short s = 0; s < 3; ++s)
+      a2_thermo += U[s]/rho * jp[s];
+
+    a2_thermo += jp[5]*(H-u2) + jp[6]*eve;
+
+    update(2, (a2_thermo-a*a)/(a*a));
+
+    /*--- Conservative-variable scaling ---*/
+
+    const double scale[N] = {
+        rho, rho, rho,
+        rho*a, rho*a,
+        rho*a*a, rho*a*a
+    };
+
+    su2double Araw[N][N] = {};
+    su2double* Arows[N];
+
+    for (unsigned short k = 0; k < N; ++k)
+      Arows[k] = Araw[k];
+
+    GetInviscidProjJac(
+        U, V, jp, UnitNormal, 1.0, Arows);
+
+    double A[N][N] = {};
+    double P[N][N] = {};
+    double Q[N][N] = {};
+
+    double column_scale[N] = {};
+
+    for (unsigned short k = 0; k < N; ++k) {
+
+      for (unsigned short q = 0; q < N; ++q) {
+
+        A[k][q] =
+            Araw[k][q]*scale[q]/(scale[k]*a);
+
+        column_scale[q] = std::max(
+            column_scale[q],
+            std::abs(
+                P_Tensor[k][q]/scale[k]));
+      }
+    }
+
+    for (unsigned short k = 0; k < N; ++k) {
+
+      if (!(column_scale[k] > 0.0) ||
+          !std::isfinite(column_scale[k])) {
+
+        ++stats.failed;
+        ++stats.nonfinite;
+        return;
+      }
+    }
+
+    for (unsigned short k = 0; k < N; ++k) {
+
+      for (unsigned short q = 0; q < N; ++q) {
+
+        P[k][q] =
+            P_Tensor[k][q] /
+            (scale[k]*column_scale[q]);
+
+        Q[k][q] =
+            invP_Tensor[k][q] *
+            scale[q]*column_scale[k];
+      }
+    }
+
+    /*--- Full characteristic eigenvalues ---*/
+
+    double lambda[N] = {
+        un, un, un, un,
+        un+a, un-a, un
+    };
+
+    double lp[N] = {};
+    double lm[N] = {};
+
+    for (unsigned short k = 0; k < N; ++k) {
+
+      lp[k] = std::max(lambda[k], 0.0)/a;
+      lm[k] = std::min(lambda[k], 0.0)/a;
+
+      lambda[k] /= a;
+
+      const double expected =
+          positive ? lp[k] : lm[k];
+
+      /*--- CH10: actual MSW split eigenvalues ---*/
+
+      update(9, split[k]/a - expected);
+    }
+
+    /*--- CH11: projected velocity consistency ---*/
+
+    update(10, (projected_velocity-un)/a);
+
+    for (unsigned short k = 0; k < N; ++k) {
+
+      for (unsigned short q = 0; q < N; ++q) {
+
+        double PQ = 0.0;
+        double QP = 0.0;
+        double AP = 0.0;
+        double PLQ = 0.0;
+        double Aplus = 0.0;
+        double Aminus = 0.0;
+
+        for (unsigned short j = 0; j < N; ++j) {
+
+          PQ += P[k][j]*Q[j][q];
+          QP += Q[k][j]*P[j][q];
+
+          AP += A[k][j]*P[j][q];
+
+          PLQ +=
+              P[k][j]*lambda[j]*Q[j][q];
+
+          Aplus +=
+              P[k][j]*lp[j]*Q[j][q];
+
+          Aminus +=
+              P[k][j]*lm[j]*Q[j][q];
+        }
+
+        const double identity =
+            k == q ? 1.0 : 0.0;
+
+        /*--- CH04 and CH05: inverse matrices ---*/
+
+        update(3, PQ-identity);
+        update(4, QP-identity);
+
+        /*--- CH06: eigenvector equation ---*/
+
+        const double PL = P[k][q]*lambda[q];
+
+        update(5,
+            (AP-PL) /
+            std::max(1.0,
+                std::max(std::abs(AP),
+                         std::abs(PL))));
+
+        /*--- CH07: characteristic Jacobian ---*/
+
+        update(6,
+            (A[k][q]-PLQ) /
+            std::max(1.0,
+                std::max(std::abs(A[k][q]),
+                         std::abs(PLQ))));
+
+        /*--- CH08: flux splitting, same state ---*/
+
+        update(7,
+            (A[k][q]-Aplus-Aminus) /
+            std::max(1.0, std::abs(A[k][q])));
+      }
+    }
+
+    /*--- CH09: physical flux homogeneity ---*/
+
+    su2double physical_flux[N] = {};
+
+    GetInviscidProjFlux(
+        U, V, UnitNormal, physical_flux);
+
+    for (unsigned short k = 0; k < N; ++k) {
+
+      double AU = 0.0;
+
+      for (unsigned short q = 0; q < N; ++q)
+        AU += A[k][q]*U[q]/scale[q];
+
+      const double F =
+          physical_flux[k]/(scale[k]*a);
+
+      update(8,
+          (AU-F) /
+          std::max(1.0,
+              std::max(std::abs(AU),
+                       std::abs(F))));
+    }
+
+
+
+
+    /*--- REV29D3D3A3: independent energy closure ---*/
+
+    const char* energy_env =
+        std::getenv("SU2_REV29D3D3_ENERGY");
+
+    const bool energy_enabled =
+        energy_env &&
+        std::string(energy_env) == "1";
+
+    if (energy_enabled && finite && error[3] > 1.0e-8) {
+
+      /* Independent thermodynamic object.
+       * Serial diagnostic only.
+       */
+
+      static std::unique_ptr<CMutationTCLib>
+          energy_model;
+
+      if (!energy_model) {
+
+        energy_model.reset(
+            new CMutationTCLib(config, nDim));
+
+        std::cout
+            << "[REV29D3D3A3_INIT]"
+            << " IndependentModel=1"
+            << std::endl;
+      }
+
+      std::vector<su2double> rs(nSpecies);
+
+      for (unsigned short s = 0; s < nSpecies; ++s)
+        rs[s] = U[s];
+
+      energy_model->SetTDStateRhosTTv(
+          rs, V[T_INDEX], V[TVE_INDEX]);
+
+      const auto energies_mpp =
+          energy_model->ComputeMixtureEnergies();
+
+      if (energies_mpp.size() != 2) {
+
+        SU2_MPI::Error(
+            "REV29D3D3A3: expected two energies.",
+            CURRENT_FUNCTION);
+      }
+
+      /* Conservative specific energies. */
+
+      const long double rho_ld = rho;
+
+      long double kinetic = 0.0L;
+
+      for (unsigned short d = 0; d < nDim; ++d) {
+
+        const long double ud =
+            static_cast<long double>(
+                U[nSpecies+d]) / rho_ld;
+
+        kinetic += 0.5L*ud*ud;
+      }
+
+      const long double eint_u =
+          static_cast<long double>(U[5]) /
+          rho_ld - kinetic;
+
+      const long double eve_u =
+          static_cast<long double>(U[6]) /
+          rho_ld;
+
+      const long double etr_u =
+          eint_u - eve_u;
+
+      /* Independent Mutation++ energies. */
+
+      const long double eint_mpp =
+          energies_mpp[0];
+
+      const long double eve_mpp =
+          energies_mpp[1];
+
+      const long double etr_mpp =
+          eint_mpp - eve_mpp;
+
+      /* Independent closure residuals. */
+
+      const long double rtr =
+          etr_u - etr_mpp;
+
+      const long double rve =
+          eve_u - eve_mpp;
+
+      /* Current Mutation++ tolerances. */
+
+      const long double tol_tr =
+          1.0e-10L +
+          1.0e-10L*std::abs(etr_u);
+
+      const long double tol_ve =
+          1.0e-12L +
+          1.0e-10L*std::abs(eve_u);
+
+      const long double eta_tr =
+          std::abs(rtr)/tol_tr;
+
+      const long double eta_ve =
+          std::abs(rve)/tol_ve;
+
+      /* Characteristic sound speed. */
+
+      const long double kappa = jp[5];
+      const long double beta  = jp[6];
+
+      long double achar2 = 0.0L;
+
+      for (unsigned short s = 0; s < nSpecies; ++s) {
+
+        achar2 +=
+            static_cast<long double>(U[s]) /
+            rho_ld *
+            static_cast<long double>(jp[s]);
+      }
+
+      achar2 +=
+          kappa *
+          (static_cast<long double>(H) -
+           static_cast<long double>(u2));
+
+      achar2 +=
+          beta * static_cast<long double>(eve);
+
+      const long double athermo2 =
+          static_cast<long double>(a)*a;
+
+      const long double delta_a2 =
+          achar2 - athermo2;
+
+      const long double predicted_delta =
+          kappa*rtr;
+
+      const long double acoustic_residual =
+          delta_a2 - predicted_delta;
+
+      /* Estimate cancellation scale. */
+
+      long double acoustic_scale =
+          std::abs(athermo2) +
+          std::abs(kappa*static_cast<long double>(H)) +
+          std::abs(kappa*static_cast<long double>(u2)) +
+          std::abs(beta*static_cast<long double>(eve));
+
+      for (unsigned short s = 0; s < nSpecies; ++s) {
+
+        acoustic_scale +=
+            std::abs(
+                static_cast<long double>(U[s]) /
+                rho_ld *
+                static_cast<long double>(jp[s]));
+      }
+
+      const long double acoustic_tol =
+          1.0e-8L +
+          1.0e-13L*acoustic_scale;
+
+      const long double acoustic_normalized =
+          std::abs(acoustic_residual) /
+          acoustic_tol;
+
+      const bool energy_finite =
+          std::isfinite(rtr) &&
+          std::isfinite(rve) &&
+          std::isfinite(eta_tr) &&
+          std::isfinite(eta_ve) &&
+          std::isfinite(delta_a2) &&
+          std::isfinite(predicted_delta) &&
+          std::isfinite(acoustic_normalized);
+
+      std::ostringstream energy_out;
+
+      energy_out << std::setprecision(17)
+          << "[REV29D3D3A3_ENERGY]"
+          << " Side=" << (positive ? "i" : "j")
+          << " Th=" << V[T_INDEX]
+          << " Tve=" << V[TVE_INDEX]
+          << " Rho=" << rho
+          << " EtrU=" << etr_u
+          << " EtrMPP=" << etr_mpp
+          << " EveU=" << eve_u
+          << " EveMPP=" << eve_mpp
+          << " Rtr=" << rtr
+          << " Rve=" << rve
+          << " TolTR=" << tol_tr
+          << " TolVE=" << tol_ve
+          << " EtaTR=" << eta_tr
+          << " EtaVE=" << eta_ve
+          << " Kappa=" << kappa
+          << " Beta=" << beta
+          << " Athermo2=" << athermo2
+          << " Achar2=" << achar2
+          << " DeltaA2=" << delta_a2
+          << " PredictedDelta=" << predicted_delta
+          << " AcousticResidual=" << acoustic_residual
+          << " AcousticTolerance=" << acoustic_tol
+          << " AcousticNormalized="
+          << acoustic_normalized
+          << " OldPQ=" << error[3]
+          << " Finite=" << energy_finite;
+
+      std::cout << energy_out.str()
+                << std::endl;
+    }
+
+    /*--- REV29D3D3A2: acoustically consistent matrices ---*/
+
+    const char* acoustic_env =
+        std::getenv("SU2_REV29D3D3_ACOUSTIC");
+
+    const bool acoustic_enabled =
+        acoustic_env &&
+        std::string(acoustic_env) == "1";
+
+    if (acoustic_enabled && finite && error[3] > 1.0e-8) {
+
+      /*--- Recompute characteristic sound speed ---*/
+
+      long double a2_char = 0.0L;
+
+      for (unsigned short s = 0; s < 3; ++s) {
+
+        a2_char +=
+            static_cast<long double>(U[s]) /
+            static_cast<long double>(rho) *
+            static_cast<long double>(jp[s]);
+      }
+
+      a2_char +=
+          static_cast<long double>(jp[5]) *
+          (static_cast<long double>(H) -
+           static_cast<long double>(u2));
+
+      a2_char +=
+          static_cast<long double>(jp[6]) *
+          static_cast<long double>(eve);
+
+      if (!(a2_char > 0.0L) ||
+          !std::isfinite(a2_char)) {
+
+        std::cout
+            << "[REV29D3D3A2_RESULT]"
+            << " Side=" << (positive ? "i" : "j")
+            << " Status=INVALID_SOUND_SPEED"
+            << std::endl;
+
+      } else {
+
+        const double a_star =
+            static_cast<double>(std::sqrt(a2_char));
+
+        /*--- Local primitive state ---*/
+
+        std::vector<su2double> Vstar(
+            V, V + nPrimVar);
+
+        Vstar[A_INDEX] = a_star;
+
+        /*--- Local characteristic matrices ---*/
+
+        su2double Pstar_raw[N][N] = {};
+        su2double Qstar_raw[N][N] = {};
+
+        su2double* Pstar_rows[N];
+        su2double* Qstar_rows[N];
+
+        for (unsigned short k = 0; k < N; ++k) {
+
+          Pstar_rows[k] = Pstar_raw[k];
+          Qstar_rows[k] = Qstar_raw[k];
+        }
+
+        su2double local_l[MAXNDIM] = {};
+        su2double local_m[MAXNDIM] = {};
+
+        CreateBasis(UnitNormal, local_l, local_m);
+
+        GetPMatrix(
+            U, Vstar.data(), jp,
+            UnitNormal, local_l, local_m,
+            Pstar_rows);
+
+        GetPMatrix_inv(
+            U, Vstar.data(), jp,
+            UnitNormal, local_l, local_m,
+            Qstar_rows);
+
+        /*--- Use the original conservative scaling ---*/
+
+        long double Ps[N][N] = {};
+        long double Qs[N][N] = {};
+        long double As[N][N] = {};
+
+        long double cs[N] = {};
+
+        bool star_finite = true;
+
+        for (unsigned short k = 0; k < N; ++k) {
+
+          for (unsigned short q = 0; q < N; ++q) {
+
+            const long double value =
+                static_cast<long double>(
+                    Pstar_raw[k][q]) / scale[k];
+
+            cs[q] = std::max(
+                cs[q], std::abs(value));
+
+            star_finite =
+                star_finite &&
+                std::isfinite(value) &&
+                std::isfinite(Qstar_raw[k][q]);
+          }
+        }
+
+        for (unsigned short k = 0; k < N; ++k) {
+
+          star_finite =
+              star_finite &&
+              std::isfinite(cs[k]) &&
+              cs[k] > 0.0L;
+        }
+
+        if (star_finite) {
+
+          for (unsigned short k = 0; k < N; ++k) {
+
+            for (unsigned short q = 0; q < N; ++q) {
+
+              Ps[k][q] =
+                  static_cast<long double>(
+                      Pstar_raw[k][q]) /
+                  (scale[k]*cs[q]);
+
+              Qs[k][q] =
+                  static_cast<long double>(
+                      Qstar_raw[k][q]) *
+                  scale[q]*cs[k];
+
+              As[k][q] =
+                  static_cast<long double>(Araw[k][q]) *
+                  scale[q]/(scale[k]*a);
+            }
+          }
+        }
+
+        /*--- Consistent eigenvalues ---*/
+
+        long double ls[N] = {
+            un, un, un, un,
+            un+a_star, un-a_star, un
+        };
+
+        for (unsigned short k = 0; k < N; ++k)
+          ls[k] /= a;
+
+        long double errPQ = 0.0L;
+        long double errQP = 0.0L;
+        long double errAP = 0.0L;
+        long double errA  = 0.0L;
+        long double errSplit = 0.0L;
+
+        if (star_finite) {
+
+          for (unsigned short k = 0; k < N; ++k) {
+
+            for (unsigned short q = 0; q < N; ++q) {
+
+              long double PQ = 0.0L;
+              long double QP = 0.0L;
+              long double AP = 0.0L;
+              long double PLQ = 0.0L;
+              long double Aplus = 0.0L;
+              long double Aminus = 0.0L;
+
+              for (unsigned short j = 0; j < N; ++j) {
+
+                PQ += Ps[k][j]*Qs[j][q];
+
+                QP += Qs[k][j]*Ps[j][q];
+
+                AP += As[k][j]*Ps[j][q];
+
+                PLQ +=
+                    Ps[k][j]*ls[j]*Qs[j][q];
+
+                Aplus +=
+                    Ps[k][j] *
+                    std::max(ls[j], 0.0L) *
+                    Qs[j][q];
+
+                Aminus +=
+                    Ps[k][j] *
+                    std::min(ls[j], 0.0L) *
+                    Qs[j][q];
+              }
+
+              const long double I =
+                  k == q ? 1.0L : 0.0L;
+
+              const long double PL =
+                  Ps[k][q]*ls[q];
+
+              star_finite =
+                  star_finite &&
+                  std::isfinite(PQ) &&
+                  std::isfinite(QP) &&
+                  std::isfinite(AP) &&
+                  std::isfinite(PL) &&
+                  std::isfinite(PLQ) &&
+                  std::isfinite(Aplus) &&
+                  std::isfinite(Aminus) &&
+                  std::isfinite(As[k][q]);
+
+              errPQ = std::max(
+                  errPQ, std::abs(PQ-I));
+
+              errQP = std::max(
+                  errQP, std::abs(QP-I));
+
+              errAP = std::max(
+                  errAP,
+                  std::abs(AP-PL) /
+                  std::max(1.0L,
+                      std::max(
+                          std::abs(AP),
+                          std::abs(PL))));
+
+              errA = std::max(
+                  errA,
+                  std::abs(As[k][q]-PLQ) /
+                  std::max(1.0L,
+                      std::max(
+                          std::abs(As[k][q]),
+                          std::abs(PLQ))));
+
+              errSplit = std::max(
+                  errSplit,
+                  std::abs(
+                      As[k][q]-Aplus-Aminus) /
+                  std::max(
+                      1.0L,
+                      std::abs(As[k][q])));
+            }
+          }
+        }
+
+        const bool recovered =
+            star_finite &&
+            errPQ <= 1.0e-8L &&
+            errQP <= 1.0e-8L &&
+            errAP <= 1.0e-8L &&
+            errA <= 1.0e-8L &&
+            errSplit <= 1.0e-8L;
+
+        std::ostringstream acoustic_out;
+
+        acoustic_out << std::setprecision(17)
+            << "[REV29D3D3A2_RESULT]"
+            << " Side=" << (positive ? "i" : "j")
+            << " Th=" << V[nSpecies]
+            << " Tve=" << V[nSpecies+1]
+            << " Rho=" << rho
+            << " Aold=" << a
+            << " Astar=" << a_star
+            << " DeltaA2="
+            << a2_char -
+               static_cast<long double>(a)*a
+            << " OldPQ=" << error[3]
+            << " NewPQ=" << errPQ
+            << " NewQP=" << errQP
+            << " NewAP=" << errAP
+            << " NewA=" << errA
+            << " NewSplit=" << errSplit
+            << " Finite=" << star_finite
+            << " Status="
+            << (recovered ? "PASS" : "FAIL");
+
+        std::cout << acoustic_out.str()
+                  << std::endl;
+      }
+    }
+
+    /*--- REV29D3D3A1: characteristic conditioning ---*/
+
+    if (finite && error[3] > 1.0e-8) {
+
+      long double normP = 0.0L;
+      long double normQ = 0.0L;
+
+      long double normResidualPQ = 0.0L;
+      long double normResidualQP = 0.0L;
+
+      long double maxPQ = 0.0L;
+      long double maxQP = 0.0L;
+
+      unsigned short rowPQ = 0;
+      unsigned short colPQ = 0;
+
+      unsigned short rowQP = 0;
+      unsigned short colQP = 0;
+
+      long double signedPQ = 0.0L;
+
+      for (unsigned short k = 0; k < N; ++k) {
+
+        long double rowP = 0.0L;
+        long double rowQ = 0.0L;
+
+        long double rowResidualPQ = 0.0L;
+        long double rowResidualQP = 0.0L;
+
+        for (unsigned short q = 0; q < N; ++q) {
+
+          rowP += std::abs(
+              static_cast<long double>(P[k][q]));
+
+          rowQ += std::abs(
+              static_cast<long double>(Q[k][q]));
+
+          long double pq = 0.0L;
+          long double qp = 0.0L;
+
+          for (unsigned short j = 0; j < N; ++j) {
+
+            pq +=
+                static_cast<long double>(P[k][j]) *
+                static_cast<long double>(Q[j][q]);
+
+            qp +=
+                static_cast<long double>(Q[k][j]) *
+                static_cast<long double>(P[j][q]);
+          }
+
+          const long double identity =
+              k == q ? 1.0L : 0.0L;
+
+          const long double rpq = pq - identity;
+          const long double rqp = qp - identity;
+
+          rowResidualPQ += std::abs(rpq);
+          rowResidualQP += std::abs(rqp);
+
+          if (std::abs(rpq) > maxPQ) {
+
+            maxPQ = std::abs(rpq);
+
+            rowPQ = k;
+            colPQ = q;
+
+            signedPQ = rpq;
+          }
+
+          if (std::abs(rqp) > maxQP) {
+
+            maxQP = std::abs(rqp);
+
+            rowQP = k;
+            colQP = q;
+          }
+        }
+
+        normP = std::max(normP, rowP);
+        normQ = std::max(normQ, rowQ);
+
+        normResidualPQ =
+            std::max(normResidualPQ, rowResidualPQ);
+
+        normResidualQP =
+            std::max(normResidualQP, rowResidualQP);
+      }
+
+      const long double condInf = normP*normQ;
+
+      const long double etaPQ =
+          normResidualPQ/condInf;
+
+      const long double etaQP =
+          normResidualQP/condInf;
+
+      /*--- Acoustic compatibility ---*/
+
+      const unsigned short IE = nSpecies+nDim;
+      const unsigned short IEV = IE+1;
+
+      const long double rhoLD =
+          static_cast<long double>(V[RHO_INDEX]);
+
+      const long double kappa =
+          static_cast<long double>(jp[IE]);
+
+      const long double beta =
+          static_cast<long double>(jp[IEV]);
+
+      const long double H =
+          static_cast<long double>(V[H_INDEX]);
+
+      const long double eve =
+          static_cast<long double>(U[IEV])/rhoLD;
+
+      long double vel2 = 0.0L;
+      long double speciesTerm = 0.0L;
+
+      for (unsigned short d = 0; d < nDim; ++d) {
+
+        const long double vel =
+            static_cast<long double>(
+                V[VEL_INDEX+d]);
+
+        vel2 += vel*vel;
+      }
+
+      for (unsigned short s = 0; s < nSpecies; ++s) {
+
+        const long double Ys =
+            static_cast<long double>(
+                V[RHOS_INDEX+s])/rhoLD;
+
+        speciesTerm +=
+            Ys*static_cast<long double>(jp[s]);
+      }
+
+      const long double a2 =
+          static_cast<long double>(a)*
+          static_cast<long double>(a);
+
+      const long double achar2 =
+          speciesTerm +
+          kappa*(H-vel2) +
+          beta*eve;
+
+      const long double deltaA =
+          (achar2-a2)/a2;
+
+      /*--- Predicted energy-species inverse defect ---*/
+
+      long double predicted[N] = {};
+      long double maxPrediction = 0.0L;
+
+      for (unsigned short s = 0; s < nSpecies; ++s) {
+
+        predicted[s] =
+            static_cast<long double>(scale[s]) /
+            static_cast<long double>(scale[IE]) *
+            static_cast<long double>(jp[s]) /
+            kappa * deltaA;
+
+        maxPrediction = std::max(
+            maxPrediction,
+            std::abs(predicted[s]));
+      }
+
+      const bool predictionApplicable =
+          rowPQ == IE && colPQ < nSpecies;
+
+      const long double predictedAtMax =
+          predictionApplicable ?
+          predicted[colPQ] : 0.0L;
+
+      const long double predictionError =
+          predictionApplicable ?
+          std::abs(signedPQ-predictedAtMax) /
+          std::max(1.0e-30L, maxPQ) : -1.0L;
+
+      std::ostringstream reportA1;
+
+      reportA1 << std::setprecision(18)
+
+          << "[REV29D3D3A1_CONDITION]"
+
+          << " Side=" << (positive ? "i" : "j")
+
+          << " Th=" << V[T_INDEX]
+          << " Tve=" << V[TVE_INDEX]
+
+          << " CondInf=" << condInf
+          << " NormP=" << normP
+          << " NormQ=" << normQ
+
+          << " PQDouble=" << error[3]
+          << " PQLongDouble=" << maxPQ
+
+          << " QPDouble=" << error[4]
+          << " QPLongDouble=" << maxQP
+
+          << " EtaPQ=" << etaPQ
+          << " EtaQP=" << etaQP
+
+          << " RowPQ=" << rowPQ
+          << " ColPQ=" << colPQ
+
+          << " RowQP=" << rowQP
+          << " ColQP=" << colQP
+
+          << " SignedPQ=" << signedPQ
+
+          << " A2=" << a2
+          << " Achar2=" << achar2
+          << " DeltaA=" << deltaA
+
+          << " Kappa=" << kappa
+          << " Beta=" << beta
+
+          << " ChiAr=" << jp[0]
+          << " ChiH2=" << jp[1]
+          << " ChiH=" << jp[2]
+
+          << " PredAr=" << predicted[0]
+          << " PredH2=" << predicted[1]
+          << " PredH=" << predicted[2]
+
+          << " MaxPrediction=" << maxPrediction
+
+          << " PredictionApplicable="
+          << predictionApplicable
+
+          << " PredictedAtMax=" << predictedAtMax
+
+          << " PredictionError=" << predictionError;
+
+      std::cout << reportA1.str() << std::endl;
+    }
+
+    bool passed = finite;
+
+    for (unsigned short k = 0; k < 11; ++k) {
+
+      stats.maxima[k] =
+          std::max(stats.maxima[k], error[k]);
+
+      const double tolerance =
+          k <= 1 ? 1.0e-12 : 1.0e-8;
+
+      if (error[k] > tolerance)
+        passed = false;
+    }
+
+    if (!finite)
+      ++stats.nonfinite;
+
+    if (!passed)
+      ++stats.failed;
+
+    if (stats.checked <= 4 ||
+        (!passed && stats.failed <= 20)) {
+
+      std::ostringstream report;
+
+      report << std::setprecision(16)
+          << "[REV29D3D3A_STATE]"
+          << " Side=" << (positive ? "i" : "j")
+          << " Th=" << V[T_INDEX]
+          << " Tve=" << V[TVE_INDEX]
+          << " SoundSpeed=" << a
+          << " ProjectedVelocity=" << un;
+
+      for (unsigned short k = 0; k < 11; ++k)
+        report << " CH" << k+1 << "=" << error[k];
+
+      report << " Status="
+          << (passed ? "PASS" : "FAIL");
+
+      std::cout << report.str() << std::endl;
+    }
+  };
+
+#endif
+
+
+
   /*--- Calculate supporting geometry parameters ---*/
   Area = GeometryToolbox::Norm(nDim, Normal);
 
@@ -585,6 +1742,15 @@ CNumerics::ResidualType<> CUpwMSW_NEMO::ComputeResidual(const CConfig *config) {
   GetPMatrix(Ust_i, Vst_i, dPdUst_i, UnitNormal, l, m, P_Tensor);
   GetPMatrix_inv(Ust_i, Vst_i, dPdUst_i, UnitNormal, l, m, invP_Tensor);
 
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+
+  check_characteristic(
+      Ust_i, Vst_i, dPdUst_i,
+      l, Lambda_i, ProjVelst_i, true);
+
+#endif
+
+
   /*--- REV20A_MSW_CHECK: diagnostic only ---*/
   {
     static unsigned long rev20a_calls = 0;
@@ -791,6 +1957,15 @@ CNumerics::ResidualType<> CUpwMSW_NEMO::ComputeResidual(const CConfig *config) {
   CreateBasis(UnitNormal,l,m);
   GetPMatrix(Ust_j, Vst_j, dPdUst_j, UnitNormal, l, m, P_Tensor);
   GetPMatrix_inv(Ust_j, Vst_j, dPdUst_j, UnitNormal, l, m, invP_Tensor);
+
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+
+  check_characteristic(
+      Ust_j, Vst_j, dPdUst_j,
+      l, Lambda_j, ProjVelst_j, false);
+
+#endif
+
 
   /*--- Projected flux (f-) ---*/
   su2double Proj_ModJac_Tensor_j;
