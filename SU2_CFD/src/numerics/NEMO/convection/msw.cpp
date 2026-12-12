@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <iomanip>
 #include <sstream>
+#include <fstream>
+#include <set>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -769,6 +771,589 @@ CNumerics::ResidualType<> CUpwMSW_NEMO::ComputeResidual(const CConfig *config) {
     std::cout
         << "[REV29D3D4B_COMPLETE]"
         << " Expected=9408"
+        << " Comparisons=" << comparisons
+        << " Invalid=" << invalid
+        << " Skipped=" << skipped
+        << std::endl;
+
+    std::cout.precision(old_precision);
+  }
+
+#endif
+
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+
+  /*--- REV29D3D4C3: independent physical flux Jacobian ---*/
+
+  const char* fd_c3_env =
+      std::getenv("SU2_REV29D3D4C_FD");
+
+  static bool fd_c3_done = false;
+
+  if (fd_c3_env &&
+      std::string(fd_c3_env) == "1" &&
+      !fd_c3_done) {
+
+    bool serial_ok = (SU2_MPI::GetSize() == 1);
+
+#ifdef _OPENMP
+    serial_ok = serial_ok &&
+                (omp_get_max_threads() == 1);
+#endif
+
+    if (!serial_ok ||
+        nDim != 2 ||
+        nSpecies != 3 ||
+        nVar != 7 ||
+        ionization ||
+        nEl != 0 ||
+        config->GetKind_FluidModel() != MUTATIONPP ||
+        config->GetKind_TimeIntScheme_Flow()
+            != RUNGE_KUTTA_EXPLICIT) {
+
+      SU2_MPI::Error(
+          "Invalid REV29D3D4C3 configuration.",
+          CURRENT_FUNCTION);
+    }
+
+    fd_c3_done = true;
+
+    CMutationTCLib test(config, nDim);
+
+
+    struct CFDState {
+      unsigned long point_id;
+      su2double z;
+      su2double r;
+      std::vector<su2double> U;
+      su2double Th;
+      su2double Tv;
+      su2double p;
+    };
+
+    const char* csv_path =
+        std::getenv("SU2_REV29D3D4C_CSV");
+
+    if (!csv_path) {
+      SU2_MPI::Error(
+          "Missing REV29D3D4C CSV path.",
+          CURRENT_FUNCTION);
+    }
+
+    std::ifstream input(csv_path);
+
+    if (!input.is_open()) {
+      SU2_MPI::Error(
+          "Cannot open REV29D3D4C CSV.",
+          CURRENT_FUNCTION);
+    }
+
+    std::string line;
+
+    std::getline(input, line);
+
+    const std::string expected_header =
+        "PointID,x,y,Density_0,Density_1,Density_2,"
+        "Momentum_x,Momentum_y,Energy,Energy_ve,"
+        "Temperature_tr,Temperature_ve,Pressure";
+
+    if (line != expected_header) {
+      SU2_MPI::Error(
+          "Invalid REV29D3D4C CSV header.",
+          CURRENT_FUNCTION);
+    }
+
+    std::vector<CFDState> states;
+    std::set<unsigned long> point_ids;
+
+    while (std::getline(input, line)) {
+
+      if (line.empty()) continue;
+
+      std::replace(
+          line.begin(), line.end(), ',', ' ');
+
+      std::istringstream row(line);
+
+      CFDState state;
+      state.U.resize(7);
+
+      bool ok = bool(
+          row >> state.point_id
+              >> state.z >> state.r);
+
+      for (unsigned short j = 0; j < 7; ++j)
+        ok = bool(row >> state.U[j]) && ok;
+
+      ok = bool(
+          row >> state.Th >> state.Tv >> state.p
+      ) && ok;
+
+      std::string extra;
+      if (row >> extra) ok = false;
+
+      for (const auto value : state.U)
+        ok = ok && std::isfinite(value);
+
+      ok = ok &&
+          std::isfinite(state.z) &&
+          std::isfinite(state.r) &&
+          std::isfinite(state.Th) &&
+          std::isfinite(state.Tv) &&
+          std::isfinite(state.p) &&
+          state.U[0] > 0.0 &&
+          state.U[1] > 0.0 &&
+          state.U[2] > 0.0 &&
+          state.U[6] > 0.0 &&
+          state.Th > 50.0 &&
+          state.Tv > 50.0 &&
+          state.p > 0.0;
+
+      if (!ok ||
+          !point_ids.insert(state.point_id).second) {
+        SU2_MPI::Error(
+            "Invalid or duplicate CFD state.",
+            CURRENT_FUNCTION);
+      }
+
+      states.push_back(state);
+    }
+
+    if (states.size() != 128) {
+      SU2_MPI::Error(
+          "Expected exactly 128 CFD states.",
+          CURRENT_FUNCTION);
+    }
+
+    std::cout
+        << "[REV29D3D4C3_INPUT]"
+        << " States=" << states.size()
+        << " UniquePoints=" << point_ids.size()
+        << std::endl;
+
+    const su2double normals[3][2] = {
+        {1.0, 0.0},
+        {0.0, 1.0},
+        {0.6, 0.8}
+    };
+
+    const su2double factors[8] = {
+        5.0e-1,
+        2.0e-1,
+        1.0e-1,
+        5.0e-2,
+        1.0e-2,
+        1.0e-3,
+        1.0e-4,
+        1.0e-5
+    };
+
+    const char* names[7] = {
+        "rho_Ar",
+        "rho_H2",
+        "rho_H",
+        "rho_uz",
+        "rho_ur",
+        "rho_E",
+        "rho_Eve"
+    };
+
+    const unsigned short IE = nSpecies+nDim;
+    const unsigned short IVE = IE+1;
+
+
+
+    unsigned long comparisons = 0;
+    unsigned long invalid = 0;
+    unsigned long skipped = 0;
+
+    const auto old_precision =
+        std::cout.precision();
+
+    std::cout.precision(17);
+
+
+    for (unsigned short c = 0;
+         c < states.size(); ++c) {
+
+      const auto& state = states[c];
+
+      const su2double Th = state.Th;
+      const su2double Tv = state.Tv;
+
+      std::vector<su2double> U = state.U;
+
+      std::vector<su2double> rs = {
+          U[0], U[1], U[2]
+      };
+
+      const su2double rho =
+          rs[0] + rs[1] + rs[2];
+
+      std::vector<su2double> V(nPrimVar, 0.0);
+
+      V[T_INDEX] = Th;
+      V[TVE_INDEX] = Tv;
+
+      test.SetTDStateRhosTTv(rs, Th, Tv);
+
+      if (!test.ReconstructMSWState_REV23C(
+              U.data(), V.data())) {
+
+        SU2_MPI::Error(
+            "REV29D3D4C3: base reconstruction failed.",
+            CURRENT_FUNCTION);
+      }
+
+
+      const su2double errTh =
+          std::abs(V[T_INDEX]-Th) /
+          std::max(su2double(1.0), std::abs(Th));
+
+      const su2double errTv =
+          std::abs(V[TVE_INDEX]-Tv) /
+          std::max(su2double(1.0), std::abs(Tv));
+
+      const su2double errP =
+          std::abs(V[P_INDEX]-state.p) /
+          std::max(su2double(1.0), std::abs(state.p));
+
+      if (!std::isfinite(errTh) ||
+          !std::isfinite(errTv) ||
+          !std::isfinite(errP) ||
+          errTh > 1.0e-7 ||
+          errTv > 1.0e-7 ||
+          errP > 1.0e-7) {
+
+        SU2_MPI::Error(
+            "CFD base state reconstruction mismatch.",
+            CURRENT_FUNCTION);
+      }
+
+      std::cout
+          << "[REV29D3D4C3_BASE]"
+          << " PointID=" << state.point_id
+          << " ErrorTh=" << errTh
+          << " ErrorTv=" << errTv
+          << " ErrorP=" << errP
+          << std::endl;
+
+      su2double jp[7] = {};
+      su2double jt[7] = {};
+      su2double jtv[7] = {};
+
+      test.ComputeThermoDerivatives_MPP_Neutral(
+          V.data(), jp, jt, jtv);
+
+      const su2double a = V[A_INDEX];
+
+      if (!(a > 0.0) || !std::isfinite(a)) {
+        SU2_MPI::Error(
+            "REV29D3D4C3: invalid sound speed.",
+            CURRENT_FUNCTION);
+      }
+
+      const su2double D[7] = {
+          rho,
+          rho,
+          rho,
+          rho*a,
+          rho*a,
+          rho*a*a,
+          rho*a*a
+      };
+
+      std::cout
+          << "[REV29D3D4C3_CASE]"
+          << " Case=" << c+1
+                  << " PointID=" << state.point_id
+          << " Th=" << Th
+          << " Tve=" << Tv
+          << " ThRecovered=" << V[T_INDEX]
+          << " TveRecovered=" << V[TVE_INDEX]
+          << " Rho=" << rho
+          << " Pressure=" << V[P_INDEX]
+          << " SoundSpeed=" << a
+          << " RhoE=" << U[IE]
+          << " RhoEve=" << U[IVE]
+          << std::endl;
+
+      /* Independent physical flux evaluation. */
+
+      auto fluxFromU =
+          [&](const std::vector<su2double>& Q,
+              const su2double* normal)
+          -> std::vector<su2double> {
+
+        std::vector<su2double> r(3, 0.0);
+
+        su2double density = 0.0;
+
+        for (unsigned short s = 0; s < 3; ++s) {
+          r[s] = Q[s];
+          density += r[s];
+        }
+
+        const su2double vz = Q[3]/density;
+        const su2double vr = Q[4]/density;
+
+        const su2double kinetic =
+            0.5*density*(vz*vz+vr*vr);
+
+        /* Reset initial thermodynamic state. */
+
+        test.SetTDStateRhosTTv(rs, Th, Tv);
+
+        const auto temps =
+            test.ComputeTemperatures(
+                r, Q[IE], Q[IVE],
+                kinetic, Tv);
+
+        if (temps.size() != 2 ||
+            !std::isfinite(temps[0]) ||
+            !std::isfinite(temps[1]) ||
+            !(temps[0] > 50.0) ||
+            !(temps[1] > 50.0) ||
+            !(temps[0] < 8.0e4) ||
+            !(temps[1] < 8.0e4)) {
+
+          return {};
+        }
+
+        test.SetTDStateRhosTTv(
+            r, temps[0], temps[1]);
+
+
+        const auto recovered =
+            test.ComputeMixtureEnergies();
+
+        if (recovered.size() != 2)
+          return {};
+
+        const su2double target_tr =
+            (Q[IE]-kinetic-Q[IVE])/density;
+
+        const su2double target_ve =
+            Q[IVE]/density;
+
+        const su2double residual_tr =
+            target_tr-(recovered[0]-recovered[1]);
+
+        const su2double residual_ve =
+            target_ve-recovered[1];
+
+        const su2double tol_tr =
+            1.0e-10 +
+            1.0e-11*std::abs(target_tr);
+
+        const su2double tol_ve =
+            1.0e-12 +
+            1.0e-10*std::abs(target_ve);
+
+        if (!std::isfinite(residual_tr) ||
+            !std::isfinite(residual_ve) ||
+            std::abs(residual_tr) > 1.1*tol_tr ||
+            std::abs(residual_ve) > 1.1*tol_ve) {
+
+          std::cout
+              << "[REV29D3D4C3_INVERSION]"
+              << " PointID=" << state.point_id
+              << " ResidualTR=" << residual_tr
+              << " ResidualVE=" << residual_ve
+              << " TolTR=" << tol_tr
+              << " TolVE=" << tol_ve
+              << std::endl;
+
+          return {};
+        }
+
+        const su2double p =
+            test.ComputePressure();
+
+        if (!(p > 0.0) || !std::isfinite(p))
+          return {};
+
+        const su2double un =
+            vz*normal[0]+vr*normal[1];
+
+        std::vector<su2double> F(7, 0.0);
+
+        for (unsigned short s = 0; s < 3; ++s)
+          F[s] = Q[s]*un;
+
+        F[3] = Q[3]*un+p*normal[0];
+        F[4] = Q[4]*un+p*normal[1];
+
+        F[IE] = (Q[IE]+p)*un;
+        F[IVE] = Q[IVE]*un;
+
+        return F;
+      };
+
+      for (unsigned short n = 0; n < 3; ++n) {
+
+        su2double normal[2] = {
+            normals[n][0],
+            normals[n][1]
+        };
+
+        su2double A[7][7] = {};
+        su2double* rows[7] = {};
+
+        for (unsigned short i = 0; i < 7; ++i)
+          rows[i] = A[i];
+
+        GetInviscidProjJac(
+            U.data(),
+            V.data(),
+            jp,
+            normal,
+            1.0,
+            rows);
+
+        for (unsigned short j = 0; j < 7; ++j) {
+
+          su2double scale = std::abs(U[j]);
+
+          if (j == 3 || j == 4)
+            scale = std::max(scale, rho);
+
+          if (j == IE)
+            scale = std::max(
+                scale, std::abs(V[P_INDEX]));
+
+          for (const auto factor : factors) {
+
+            const su2double delta = factor*scale;
+
+            std::vector<su2double> Up = U;
+            std::vector<su2double> Um = U;
+
+            Up[j] += delta;
+            Um[j] -= delta;
+
+            const su2double actual_delta =
+                Up[j]-Um[j];
+
+            if (!(delta > 0.0) ||
+                !(actual_delta > 0.0) ||
+                !std::isfinite(actual_delta) ||
+                (j < 3 && !(Um[j] > 0.0)) ||
+                (j == IVE && !(Um[j] > 0.0))) {
+
+              skipped += 7;
+
+              std::cout
+                  << "[REV29D3D4C3_SKIP]"
+                  << " Case=" << c+1
+                  << " PointID=" << state.point_id
+                  << " Normal=" << n+1
+                  << " Column=" << j
+                  << " Factor=" << factor
+                  << std::endl;
+
+              continue;
+            }
+
+            const auto Fp =
+                fluxFromU(Up, normal);
+
+            const auto Fm =
+                fluxFromU(Um, normal);
+
+            if (Fp.size() != 7 ||
+                Fm.size() != 7) {
+
+              invalid += 7;
+
+              std::cout
+                  << "[REV29D3D4C3_INVALID]"
+                  << " Case=" << c+1
+                  << " PointID=" << state.point_id
+                  << " Normal=" << n+1
+                  << " Column=" << j
+                  << " Factor=" << factor
+                  << std::endl;
+
+              continue;
+            }
+
+            for (unsigned short i = 0; i < 7; ++i) {
+
+              const su2double numerical =
+                  (Fp[i]-Fm[i])/actual_delta;
+
+              const su2double analytical =
+                  A[i][j];
+
+              const su2double weight =
+                  D[j]/(a*D[i]);
+
+              const su2double an =
+                  analytical*weight;
+
+              const su2double fd =
+                  numerical*weight;
+
+              const su2double abs_error =
+                  std::abs(an-fd);
+
+              const su2double denominator =
+                  std::max(
+                      su2double(1.0),
+                      std::max(
+                          std::abs(an),
+                          std::abs(fd)));
+
+              const su2double error =
+                  abs_error/denominator;
+
+              const bool structural_zero =
+                  (i < 3 && j >= IE) ||
+                  (i == IVE && j == IE);
+
+              const bool finite =
+                  std::isfinite(an) &&
+                  std::isfinite(fd) &&
+                  std::isfinite(error);
+
+              ++comparisons;
+
+              if (!finite) ++invalid;
+
+              std::cout
+                  << "[REV29D3D4C3_FD]"
+                  << " Case=" << c+1
+                  << " PointID=" << state.point_id
+                  << " Normal=" << n+1
+                  << " Row=" << i
+                  << " Column=" << j
+                  << " Equation=" << names[i]
+                  << " Variable=" << names[j]
+                  << " Factor=" << factor
+                  << " Delta=" << delta
+                  << " ActualDelta=" << actual_delta
+                  << " Analytic=" << analytical
+                  << " Numerical=" << numerical
+                  << " AnalyticScaled=" << an
+                  << " NumericalScaled=" << fd
+                  << " Plus=" << Fp[i]
+                  << " Minus=" << Fm[i]
+                  << " AbsError=" << abs_error
+                  << " Error=" << error
+                  << " StructuralZero="
+                  << structural_zero
+                  << " Finite=" << finite
+                  << std::endl;
+            }
+          }
+        }
+      }
+    }
+
+    std::cout
+        << "[REV29D3D4C3_COMPLETE]"
+        << " Expected=150528"
         << " Comparisons=" << comparisons
         << " Invalid=" << invalid
         << " Skipped=" << skipped
