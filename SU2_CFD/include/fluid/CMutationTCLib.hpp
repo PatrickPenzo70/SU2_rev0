@@ -32,6 +32,14 @@
 #if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
 #include "mutation++.h"
 
+/*--- REV30A3B1: thermochemical transfer model ---*/
+namespace Mutation {
+namespace Transfer {
+class MillikanWhite;
+}
+}
+
+
 /*!
  * \derived class CMutationTCLib
  * \brief Child class for Mutation++ nonequilibrium gas model.
@@ -42,6 +50,21 @@ class CMutationTCLib : public CNEMOGas {
 private:
 
   std::unique_ptr<Mutation::Mixture> mix; /*!< \brief Pointer to object Mixture from Mutation++ library. */
+
+  /*--- REV30A3B1: validated neutral Ar-H2-H model ---*/
+  bool thermochemicalArH2Supported{false};
+
+  std::unique_ptr<Mutation::Transfer::MillikanWhite>
+      thermochemical_mwVT;
+
+  /*--- REV30A3B2: conservative source Jacobian ---*/
+  void FillThermochemicalJacobian(
+      const su2double* V,
+      const su2double* dTdU,
+      const su2double* dTvedU,
+      su2double** val_jacobian,
+      bool chemistry);
+
 
   vector<su2double> Cv_ks,                /*!< \brief Species specific heats at constant volume. */
   es,                                     /*!< \brief Species energies. */
@@ -134,6 +157,16 @@ public:
    * \brief Compute vibrational energy source term.
    */
   su2double ComputeEveSourceTerm() final;
+
+  /*--- REV30A3B2: vibronic source Jacobian ---*/
+  void GetEveSourceTermJacobian(
+      const su2double* V,
+      const su2double* eve,
+      const su2double* cvve,
+      const su2double* dTdU,
+      const su2double* dTvedU,
+      su2double** val_jacobian) override;
+
 
   /*!
    * \brief Compute species enthalpies.

@@ -32,6 +32,13 @@
 
 #include "../../include/fluid/CMutationTCLib.hpp"
 
+/*--- REV30A3B1: validated thermochemical model ---*/
+#include "MillikanWhite.h"
+
+#include "../../include/fluid/MPPArH2ConservativeAdapter.hpp"
+
+
+
 CMutationTCLib::CMutationTCLib(const CConfig* config, unsigned short val_nDim): CNEMOGas(config, val_nDim){
 
   Mutation::MixtureOptions opt(gas_model);
@@ -67,6 +74,37 @@ CMutationTCLib::CMutationTCLib(const CConfig* config, unsigned short val_nDim): 
 
   if (mix->hasElectrons()) { nHeavy = nSpecies-1; nEl = 1; }
   else { nHeavy = nSpecies; nEl = 0; }
+
+  /*--- REV30A3B1: identify the validated neutral model ---*/
+
+  thermochemicalArH2Supported =
+      gas_model == "ArH2_87_13_rev29r2"
+      && nDim == 2
+      && nSpecies == 3
+      && nEnergyEq == 2
+      && !ionization
+      && nEl == 0
+      && mix->nSpecies() == 3
+      && mix->nEnergyEqns() == 2
+      && mix->speciesName(0) == "Ar"
+      && mix->speciesName(1) == "H2"
+      && mix->speciesName(2) == "H"
+      && mix->nReactions() == (frozen ? 0 : 1);
+
+  if (thermochemicalArH2Supported) {
+
+    thermochemical_mwVT.reset(
+        new Mutation::Transfer::MillikanWhite(*mix));
+
+    if (thermochemical_mwVT->nVibrators() != 1
+        || (*thermochemical_mwVT)[0].index() != 1) {
+
+      SU2_MPI::Error(
+          "REV30A3B1: unexpected Millikan-White model.",
+          CURRENT_FUNCTION);
+    }
+  }
+
 
   /*--- Set up catalytic recombination table. ---*/
   // Creation/Destruction (+1/-1), Index of monoatomic reactants
@@ -1341,6 +1379,13 @@ vector<su2double>& CMutationTCLib::ComputeNetProductionRates(bool implicit, cons
 
   mix->netProductionRates(ws.data());
 
+  /*--- REV30A3B2: chemistry source Jacobian ---*/
+  if (implicit) {
+    FillThermochemicalJacobian(
+        V, dTdU, dTvedU,
+        val_jacobian, true);
+  }
+
   return ws;
 }
 
@@ -1352,6 +1397,187 @@ su2double CMutationTCLib::ComputeEveSourceTerm(){
 
   return omega;
 }
+
+/*--- REV30A3B2: vibronic source Jacobian ---*/
+
+/*--- REV30A3B3: analytical conservative source Jacobian ---*/
+
+void CMutationTCLib::FillThermochemicalJacobian(
+    const su2double* V,
+    const su2double* dTdU,
+    const su2double* dTvedU,
+    su2double** val_jacobian,
+    bool chemistry)
+{
+  namespace Kernel = MPPArH2Thermochemical;
+  namespace Adapter = MPPArH2ConservativeAdapter;
+
+  /*--- Restrict to the validated neutral 2D model. ---*/
+
+  if (!thermochemicalArH2Supported ||
+      !thermochemical_mwVT ||
+      !mix ||
+      nSpecies != 3 ||
+      nDim != 2) {
+
+    SU2_MPI::Error(
+        "REV30A3B3: unsupported thermochemical model.",
+        CURRENT_FUNCTION);
+  }
+
+  /*--- Check input pointers. ---*/
+
+  if (!V || !dTdU || !dTvedU || !val_jacobian) {
+
+    SU2_MPI::Error(
+        "REV30A3B3: null Jacobian input.",
+        CURRENT_FUNCTION);
+  }
+
+  constexpr std::size_t N = 7;
+
+  const bool reactive = !frozen;
+
+  /*--- Check destination rows. ---*/
+
+  if (chemistry) {
+
+    for (std::size_t i = 0; i < 3; ++i) {
+
+      if (!val_jacobian[i]) {
+
+        SU2_MPI::Error(
+            "REV30A3B3: null chemistry Jacobian row.",
+            CURRENT_FUNCTION);
+      }
+    }
+
+  } else {
+
+    if (!val_jacobian[N-1]) {
+
+      SU2_MPI::Error(
+          "REV30A3B3: null VE Jacobian row.",
+          CURRENT_FUNCTION);
+    }
+  }
+
+  /*--- Construct the primitive thermochemical state. ---*/
+
+  Kernel::State W{};
+
+  for (std::size_t i = 0; i < 3; ++i)
+    W[i] = V[i];
+
+  W[3] = V[nSpecies];
+  W[4] = V[nSpecies+1];
+
+  for (double value : W) {
+
+    if (!(value > 0.0) ||
+        !std::isfinite(value)) {
+
+      SU2_MPI::Error(
+          "REV30A3B3: invalid primitive thermochemical state.",
+          CURRENT_FUNCTION);
+    }
+  }
+
+  /*--- Molecular weights in kg/mol. ---*/
+
+  Kernel::Source mw{};
+
+  for (std::size_t i = 0; i < 3; ++i) {
+
+    mw[i] = mix->speciesMw(i);
+
+    if (!(mw[i] > 0.0) ||
+        !std::isfinite(mw[i])) {
+
+      SU2_MPI::Error(
+          "REV30A3B3: invalid molecular weight.",
+          CURRENT_FUNCTION);
+    }
+  }
+
+  /*--- Copy conservative thermodynamic derivatives. ---*/
+
+  std::array<double,N> dT{};
+  std::array<double,N> dTv{};
+
+  for (std::size_t j = 0; j < N; ++j) {
+
+    dT[j] = dTdU[j];
+    dTv[j] = dTvedU[j];
+
+    if (!std::isfinite(dT[j]) ||
+        !std::isfinite(dTv[j])) {
+
+      SU2_MPI::Error(
+          "REV30A3B3: non-finite thermodynamic derivative.",
+          CURRENT_FUNCTION);
+    }
+  }
+
+  try {
+
+    /*--- Analytical primitive source Jacobian. ---*/
+
+    const auto thermo =
+        Kernel::analytical_thermochemical_jacobian(
+            *mix,
+            *thermochemical_mwVT,
+            W,
+            mw,
+            reactive);
+
+    /*--- Conservative chain-rule transformation. ---*/
+
+    const auto result =
+        Adapter::transform<N>(
+            thermo.jac,
+            dT,
+            dTv,
+            reactive);
+
+    /*--- Transfer only the requested source rows. ---*/
+
+    if (chemistry) {
+
+      for (std::size_t i = 0; i < 3; ++i)
+        for (std::size_t j = 0; j < N; ++j)
+          val_jacobian[i][j] =
+              result.chemistry[i][j];
+
+    } else {
+
+      for (std::size_t j = 0; j < N; ++j)
+        val_jacobian[N-1][j] =
+            result.energyVE[N-1][j];
+    }
+
+  } catch (const std::exception& e) {
+
+    SU2_MPI::Error(
+        std::string("REV30A3B3: ") + e.what(),
+        CURRENT_FUNCTION);
+  }
+}
+
+
+void CMutationTCLib::GetEveSourceTermJacobian(
+    const su2double* V,
+    const su2double* eve,
+    const su2double* cvve,
+    const su2double* dTdU,
+    const su2double* dTvedU,
+    su2double** val_jacobian)
+{
+  FillThermochemicalJacobian(
+      V, dTdU, dTvedU,
+      val_jacobian, false);
+}
+
 
 vector<su2double>& CMutationTCLib::ComputeSpeciesEnthalpy(su2double val_T, su2double val_Tve, su2double *val_eves){
 
