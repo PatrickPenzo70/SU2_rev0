@@ -12,6 +12,7 @@
 
 #if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
 #include "../../../PRIMO_TEST/REV30A4/src/validate_runtime.hpp"
+#include "../../../PRIMO_TEST/REV30A4B/src/validate_mesh_runtime.hpp"
 #endif
 
 
@@ -168,6 +169,139 @@ void CNEMONSSolver::Preprocessing(CGeometry *geometry, CSolver **solver_containe
 
         SU2_MPI::Error(
             std::string("REV30A4: ") + e.what(),
+            CURRENT_FUNCTION);
+      }
+    }
+  }
+
+#endif
+
+
+  /*--- REV30A4B: spatial thermochemical validation ---*/
+
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+
+  const char* rev30_mesh_env =
+      std::getenv("SU2_REV30A4B_MESH");
+
+  if (rev30_mesh_env != nullptr &&
+      std::strcmp(rev30_mesh_env,"1")==0) {
+
+    if (SU2_MPI::GetSize()!=1 ||
+        omp_get_max_threads()!=1 ||
+        nDim!=2 ||
+        nSpecies!=3 ||
+        nVar!=7 ||
+        nPoint!=nPointDomain ||
+        nPointDomain!=15878 ||
+        config->GetKind_FluidModel()!=MUTATIONPP ||
+        config->GetKind_TimeIntScheme_Flow()!=
+            RUNGE_KUTTA_EXPLICIT) {
+
+      SU2_MPI::Error(
+          "Invalid REV30A4B configuration.",
+          CURRENT_FUNCTION);
+    }
+
+    static bool rev30_mesh_done = false;
+
+    if (!rev30_mesh_done &&
+        !Output &&
+        iMesh==MESH_0) {
+
+      rev30_mesh_done = true;
+
+      const char* csv_path =
+          std::getenv("SU2_REV30A4B_CSV");
+
+      if (csv_path==nullptr ||
+          csv_path[0]=='\0') {
+
+        SU2_MPI::Error(
+            "Set SU2_REV30A4B_CSV.",
+            CURRENT_FUNCTION);
+      }
+
+      if (ErrorCounter!=0) {
+
+        SU2_MPI::Error(
+            "Nonphysical states before REV30A4B.",
+            CURRENT_FUNCTION);
+      }
+
+      const bool reactive =
+          !config->GetFrozen();
+
+      std::cout
+          << "[REV30A4B_MESH_START]"
+          << " Mode="
+          << (reactive?"REACTIVE":"FROZEN")
+          << " DomainPoints=" << nPointDomain
+          << " InnerIter=" << config->GetInnerIter()
+          << " RKStep=" << iRKStep
+          << std::endl;
+
+      try {
+
+        std::vector<REV30A4MeshRuntime::MeshState>
+            states;
+
+        states.reserve(nPointDomain);
+
+        for (unsigned long iPoint=0;
+             iPoint<nPointDomain;++iPoint) {
+
+          REV30A4MeshRuntime::MeshState state{};
+
+          state.pointID =
+              geometry->nodes->GetGlobalIndex(iPoint);
+
+          const auto coord =
+              geometry->nodes->GetCoord(iPoint);
+
+          state.z = coord[0];
+          state.r = coord[1];
+
+          const auto V =
+              nodes->GetPrimitive(iPoint);
+
+          const auto U =
+              nodes->GetSolution(iPoint);
+
+          for (int s=0;s<3;++s)
+            state.W[s] = V[s];
+
+          state.W[3] =
+              nodes->GetTemperature(iPoint);
+
+          state.W[4] =
+              nodes->GetTemperature_ve(iPoint);
+
+          state.velocity[0] = V[nSpecies+2];
+          state.velocity[1] = V[nSpecies+3];
+
+          for (int j=0;j<7;++j)
+            state.U[j] = U[j];
+
+          states.push_back(state);
+        }
+
+        CMutationTCLib diagnostic_model(
+            config,nDim);
+
+        CNEMOGas& base_model =
+            diagnostic_model;
+
+        REV30A4MeshRuntime::Validate(
+            base_model,
+            reactive,
+            csv_path,
+            states);
+
+      } catch (const std::exception& e) {
+
+        SU2_MPI::Error(
+            std::string("REV30A4B: ")+e.what(),
             CURRENT_FUNCTION);
       }
     }
