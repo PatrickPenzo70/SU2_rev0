@@ -10,6 +10,11 @@
 #include <algorithm>
 #include "../../include/fluid/CMutationTCLib.hpp"
 
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+#include "../../../PRIMO_TEST/REV30A4/src/validate_runtime.hpp"
+#endif
+
+
 #include <cstdlib>
 #include <cmath>
 #include <algorithm>
@@ -87,6 +92,88 @@ void CNEMONSSolver::Preprocessing(CGeometry *geometry, CSolver **solver_containe
   /*--- Common preprocessing steps (implemented by CNEMOEulerSolver) ---*/
 
   CommonPreprocessing(geometry, solver_container, config, iMesh, iRKStep, RunTime_EqSystem, Output);
+
+
+  /*--- REV30A4A3B: synthetic runtime validation ---*/
+
+#if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
+
+  const char* rev30_synthetic_env =
+      std::getenv("SU2_REV30A4_SYNTHETIC");
+
+  if (rev30_synthetic_env != nullptr &&
+      std::strcmp(rev30_synthetic_env, "1") == 0) {
+
+    if (SU2_MPI::GetSize() != 1 ||
+        omp_get_max_threads() != 1 ||
+        nDim != 2 ||
+        nSpecies != 3 ||
+        nVar != 7 ||
+        config->GetKind_FluidModel() != MUTATIONPP ||
+        config->GetKind_TimeIntScheme_Flow() !=
+            RUNGE_KUTTA_EXPLICIT) {
+
+      SU2_MPI::Error(
+          "Invalid REV30A4 diagnostic configuration.",
+          CURRENT_FUNCTION);
+    }
+
+    static bool rev30_synthetic_done = false;
+
+    if (!rev30_synthetic_done &&
+        !Output &&
+        iMesh == MESH_0) {
+
+      rev30_synthetic_done = true;
+
+      const char* csv_path =
+          std::getenv("SU2_REV30A4_CSV");
+
+      if (csv_path == nullptr ||
+          csv_path[0] == '\0') {
+
+        SU2_MPI::Error(
+            "Set SU2_REV30A4_CSV before running.",
+            CURRENT_FUNCTION);
+      }
+
+      const bool reactive =
+          !config->GetFrozen();
+
+      std::cout
+          << "[REV30A4_RUNTIME_START]"
+          << " Mode="
+          << (reactive ? "REACTIVE" : "FROZEN")
+          << " MPI_Size=" << SU2_MPI::GetSize()
+          << " OMP_Threads=" << omp_get_max_threads()
+          << " nDim=" << nDim
+          << " nSpecies=" << nSpecies
+          << " nVar=" << nVar
+          << std::endl;
+
+      try {
+
+        CMutationTCLib diagnostic_model(
+            config,nDim);
+
+        CNEMOGas& base_model =
+            diagnostic_model;
+
+        REV30A4Runtime::Validate(
+            base_model,
+            reactive,
+            csv_path);
+
+      } catch (const std::exception& e) {
+
+        SU2_MPI::Error(
+            std::string("REV30A4: ") + e.what(),
+            CURRENT_FUNCTION);
+      }
+    }
+  }
+
+#endif
 
   /*--- REV29D3C3B: spatial thermodynamic Jacobian diagnostic ---*/
 
